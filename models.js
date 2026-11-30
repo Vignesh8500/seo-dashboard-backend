@@ -13,6 +13,7 @@ const clientSchema = new mongoose.Schema({
   status: { type: String, default: 'pending' },
   loginUsername: { type: String, default: '' },
   loginPasswordEnc: { type: String, default: '' },
+  teamEmails: { type: [String], default: [] },
 }, { timestamps: true });
 
 const snapshotSchema = new mongoose.Schema({
@@ -48,6 +49,7 @@ const digestSchema = new mongoose.Schema({
     emailEnabled: { type: Boolean, default: true },
     slackEnabled: { type: Boolean, default: true },
   },
+  teamDelivery: { status: String, error: String, at: Date },
   approvedBy: String,
   sentAt: Date,
 }, { timestamps: true });

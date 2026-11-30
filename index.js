@@ -872,8 +872,7 @@ async function buildComparison(client, query) {
     gscQuery(client.gscSiteUrl, g.prevStart, g.prevEnd, ['page']),
   ]);
 
-
-    // LinkedIn traffic from GA4. A failure here must never break the comparison.
+  // LinkedIn traffic from GA4. A failure here must never break the comparison.
   const [liCur, liPrev] = await Promise.all([
     getLinkedInTraffic(client.ga4PropertyId, range.start, range.end),
     getLinkedInTraffic(client.ga4PropertyId, range.prevStart, range.prevEnd),
@@ -945,47 +944,18 @@ async function sendSlack(url, text) {
   await axios.post(url, { text }, { timeout: 10000, maxRedirects: 0 });
 }
 
-// async function sendEmail({ to, subject, text }) {
-//   const html = `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;white-space:pre-wrap">${escapeHtml(text)}</div>`;
-
-//   // Option 1: your Gmail account, through a small Google Apps Script web app (plain HTTPS, so it works on Render free).
-//   if (process.env.GMAIL_SCRIPT_URL) {
-//     if (!process.env.GMAIL_SCRIPT_SECRET) throw new Error('GMAIL_SCRIPT_SECRET is not set on the server.');
-//     const r = await axios.post(
-//       process.env.GMAIL_SCRIPT_URL,
-//       { secret: process.env.GMAIL_SCRIPT_SECRET, to, subject, text, html },
-//       { timeout: 30000 } // Apps Script answers with a redirect; axios follows it
-//     );
-//     if (!r.data || typeof r.data !== 'object' || r.data.ok !== true) {
-//       const why = r.data && typeof r.data === 'object'
-//         ? (r.data.error || 'unknown error')
-//         : 'unexpected reply. Check the web app is deployed with access set to "Anyone".';
-//       throw new Error(`Gmail script: ${why}`);
-//     }
-//     return;
-//   }
-
-//   // Option 2: Resend (needs a verified domain to email other people).
-//   if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) {
-//     throw new Error('Email is not configured on the server (set GMAIL_SCRIPT_URL + GMAIL_SCRIPT_SECRET, or RESEND_API_KEY + EMAIL_FROM).');
-//   }
-//   await axios.post(
-//     'https://api.resend.com/emails',
-//     { from: process.env.EMAIL_FROM, to, subject, text, html },
-//     { headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}` }, timeout: 15000 }
-//   );
-// }
-
 // Microsoft 365 (Microsoft Graph, app-only). The token is cached until shortly before it expires.
+// clean(): removes spaces, line breaks and surrounding quotes that sneak in when pasting into Render.
+const clean = v => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
+
 let msToken = { value: null, exp: 0 };
 async function getMsToken() {
   if (msToken.value && Date.now() < msToken.exp - 60000) return msToken.value;
-  const { MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET } = process.env;
   const r = await axios.post(
-    `https://login.microsoftonline.com/${encodeURIComponent(MS_TENANT_ID)}/oauth2/v2.0/token`,
+    `https://login.microsoftonline.com/${encodeURIComponent(clean(process.env.MS_TENANT_ID))}/oauth2/v2.0/token`,
     new URLSearchParams({
-      client_id: MS_CLIENT_ID,
-      client_secret: MS_CLIENT_SECRET,
+      client_id: clean(process.env.MS_CLIENT_ID),
+      client_secret: clean(process.env.MS_CLIENT_SECRET),
       scope: 'https://graph.microsoft.com/.default',
       grant_type: 'client_credentials',
     }).toString(),
@@ -995,51 +965,13 @@ async function getMsToken() {
   return msToken.value;
 }
 
-
-// async function sendEmail({ to, subject, text }) {
-
-//   const html = `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5;white-space:pre-wrap">${escapeHtml(text)}</div>`;
-
-//   // Option 1: your Gmail account, through a small Google Apps Script web app (plain HTTPS, so it works on Render free).
-//   if (process.env.GMAIL_SCRIPT_URL) {
-//     if (!process.env.GMAIL_SCRIPT_SECRET) throw new Error('GMAIL_SCRIPT_SECRET is not set on the server.');
-//     const r = await axios.post(
-//       process.env.GMAIL_SCRIPT_URL,
-//       { secret: process.env.GMAIL_SCRIPT_SECRET, to, subject, text, html },
-//       { timeout: 30000 } // Apps Script answers with a redirect; axios follows it
-//     );
-//     if (!r.data || typeof r.data !== 'object' || r.data.ok !== true) {
-//       const why = r.data && typeof r.data === 'object'
-//         ? (r.data.error || 'unknown error')
-//         : 'unexpected reply. Check the web app is deployed with access set to "Anyone".';
-//       throw new Error(`Gmail script: ${why}`);
-//     }
-//     return;
-//   }
-
-//   // Option 2: Resend (needs a verified domain to email other people).
-//   if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) {
-//     throw new Error('Email is not configured on the server (set GMAIL_SCRIPT_URL + GMAIL_SCRIPT_SECRET, or RESEND_API_KEY + EMAIL_FROM).');
-//   }
-//   await axios.post(
-//     'https://api.resend.com/emails',
-//     { from: process.env.EMAIL_FROM, to, subject, text, html },
-//     { headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}` }, timeout: 15000 }
-//   );
-// }
-
-
-const clean = v => String(v || '').trim().replace(/^["']+|["']+$/g, '').trim();
-
 async function sendEmail({ to, subject, text }) {
-  // <br> instead of white-space:pre-wrap, because Outlook ignores pre-wrap and would run the lines together
-  //const html = `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.5">${escapeHtml(text).replace(/\r?\n/g, '<br>')}</div>`;
-    const html = textToHtml(text);
+  const html = textToHtml(text);
   const recipients = [].concat(to);
 
   // Option 1: Microsoft 365 mailbox through Microsoft Graph (plain HTTPS, so it works on Render free).
   if (process.env.MS_CLIENT_ID) {
-    const sender = process.env.MS_SENDER_EMAIL;
+    const sender = clean(process.env.MS_SENDER_EMAIL);
     if (!process.env.MS_TENANT_ID || !process.env.MS_CLIENT_SECRET || !sender) {
       throw new Error('Microsoft 365 email is not fully set up (need MS_TENANT_ID, MS_CLIENT_ID, MS_CLIENT_SECRET, MS_SENDER_EMAIL).');
     }
@@ -1059,7 +991,24 @@ async function sendEmail({ to, subject, text }) {
     return;
   }
 
-  // Option 2: a Gmail account, through a small Google Apps Script web app.
+  // Option 2: a Power Automate flow (HTTP trigger -> "Send an email (V2)").
+  if (process.env.PA_FLOW_URL) {
+    if (!process.env.PA_FLOW_SECRET) throw new Error('PA_FLOW_SECRET is not set on the server.');
+    const r = await axios.post(
+      process.env.PA_FLOW_URL,
+      { secret: process.env.PA_FLOW_SECRET, to: recipients, subject, html },
+      { timeout: 60000 }
+    );
+    if (!r.data || typeof r.data !== 'object' || r.data.ok !== true) {
+      const why = r.data && typeof r.data === 'object' && r.data.error
+        ? r.data.error
+        : 'unexpected reply. The flow must end with a Response action returning {"ok": true}.';
+      throw new Error(`Power Automate: ${why}`);
+    }
+    return;
+  }
+
+  // Option 3: a Gmail account, through a small Google Apps Script web app.
   if (process.env.GMAIL_SCRIPT_URL) {
     if (!process.env.GMAIL_SCRIPT_SECRET) throw new Error('GMAIL_SCRIPT_SECRET is not set on the server.');
     const r = await axios.post(
@@ -1076,9 +1025,9 @@ async function sendEmail({ to, subject, text }) {
     return;
   }
 
-  // Option 3: Resend (needs a verified domain to email other people).
+  // Option 4: Resend (needs a verified domain to email other people).
   if (!process.env.RESEND_API_KEY || !process.env.EMAIL_FROM) {
-    throw new Error('Email is not configured on the server (set the MS_* variables, or GMAIL_SCRIPT_URL + GMAIL_SCRIPT_SECRET, or RESEND_API_KEY + EMAIL_FROM).');
+    throw new Error('Email is not configured on the server (set the MS_* variables, or PA_FLOW_URL + PA_FLOW_SECRET, or GMAIL_SCRIPT_URL + GMAIL_SCRIPT_SECRET, or RESEND_API_KEY + EMAIL_FROM).');
   }
   await axios.post(
     'https://api.resend.com/emails',
@@ -1086,8 +1035,6 @@ async function sendEmail({ to, subject, text }) {
     { headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}` }, timeout: 15000 }
   );
 }
-
-
 
 // ---------- Email layout, dashboard-login footer, LinkedIn ----------
 const n0 = v => Math.round(Number(v) || 0).toLocaleString('en-US');
@@ -1149,6 +1096,46 @@ function finalEmailText(client, body, opts) {
   const signedAlready = /(regards|sincerely|thanks),?\s*$/i.test(text);
   const signOff = signedAlready ? '' : `Regards,\n${clean(process.env.EMAIL_SIGNATURE) || 'SEO Team'}`;
   return [text, emailFooter(client, opts), signOff].filter(Boolean).join('\n\n');
+}
+
+// ---------- Team copy: sent automatically to the team's own addresses, no draft, no client login ----------
+function teamEmailText(client, body) {
+  const url = clean(process.env.DASHBOARD_URL).replace(/\/+$/, '');
+  const lines = [
+    'INTERNAL COPY',
+    `This is the automatic team copy for ${client.name}. The client version is only sent after the draft has been reviewed and approved.`,
+    '',
+    String(body || '').trimEnd(),
+  ];
+  if (url) lines.push('', 'DASHBOARD', `Review and send the client version: ${url}/digests`, `SEO Dashboard: ${url}`);
+  lines.push('', `Regards,\n${clean(process.env.EMAIL_SIGNATURE) || 'SEO Team'}`);
+  return lines.join('\n');
+}
+
+async function sendTeamCopy(d, client) {
+  const to = client.emailEnabled !== false ? (client.teamEmails || []) : [];
+  if (!to.length) return null;
+  if (!Digest.schema.path('teamDelivery.status')) console.error('models.js is missing teamDelivery in digestSchema, so the team result cannot be saved.');
+  let status = 'sent';
+  let error = '';
+  try {
+    await sendEmail({ to, subject: `[Team copy] ${d.emailSubject}`, text: teamEmailText(client, d.emailBody) });
+  } catch (e) {
+    status = 'failed';
+    error = sendErr(e);
+    console.error(`Team copy failed for ${client.name}:`, error);
+  }
+  await Digest.updateOne({ _id: d._id }, { $set: { 'teamDelivery.status': status, 'teamDelivery.error': error, 'teamDelivery.at': new Date() } });
+  return status;
+}
+
+function parseEmails(input) {
+  const raw = Array.isArray(input) ? input : String(input).split(/[,;\s]+/);
+  const list = [...new Set(raw.map(x => String(x).trim().toLowerCase()).filter(Boolean))];
+  const bad = list.find(e => !EMAIL_RE.test(e));
+  if (bad) return { error: `"${bad}" is not a valid email address.` };
+  if (list.length > 10) return { error: 'Use 10 email addresses or fewer per list.' };
+  return { list };
 }
 
 // LinkedIn visits: any session whose source contains "linkedin" or "lnkd" (linkedin.com, lnkd.in, utm_source=linkedin ...)
@@ -1315,8 +1302,6 @@ function assembleEmail(client, cmp, p) {
   return out.join('\n').trimEnd();
 }
 
-
-
 // ---------- Draft writing (Claude) ----------
 const pathOf = u => { try { const x = new URL(u); return x.pathname + x.search; } catch { return u; } };
 const r1 = n => (n == null ? null : Math.round(n * 10) / 10);
@@ -1347,61 +1332,9 @@ function digestFacts(client, cmp) {
       gainingClicks: top(cmp.queries.clickWinners), losingClicks: top(cmp.queries.clickLosers),
     },
     pages: { gainingClicks: top(cmp.pages.clickWinners, true), losingClicks: top(cmp.pages.clickLosers, true) },
-
-        linkedin: linkedinFacts(cmp.linkedin),
+    linkedin: linkedinFacts(cmp.linkedin),
   };
 }
-
-// function parseDigest(text, clientName) {
-//   // Reads <tag>…</tag>. If the closing tag is missing (reply cut off), reads up to the next tag or the end.
-//   const grab = tag => {
-//     const m = text.match(new RegExp(`<${tag}>([\\s\\S]*?)(?:</${tag}>|(?=<(?:slack|email_subject|email_body)>)|$)`));
-//     return m ? m[1] : '';
-//   };
-//   const clean = s => s.replace(/<\/?(?:slack|email_subject|email_body)>/g, '').trim();
-//   return {
-//     slackText: clean(grab('slack')) || clean(text).slice(0, 900),
-//     emailSubject: (clean(grab('email_subject')) || `${clientName}: weekly SEO update`).slice(0, 200),
-//     emailBody: clean(grab('email_body')) || 'The email text was not generated. Click "Generate fresh draft now" to try again.',
-//   };
-// }
-
-// async function writeDigest(client, cmp) {
-//   const facts = digestFacts(client, cmp);
-//   const prompt = `You write the weekly SEO update for "${client.name}". Use ONLY the facts in the JSON. Rules:
-// - "likelyCause" and "likelyCausesForTotals" are rule-based guesses, not facts. Always call them "likely" or "possible", keep the confidence level, and never add a cause that is not in the JSON.
-// - Do not mention AI Overviews or competitors.
-// - If a list is empty, say nothing moved past the thresholds there. Do not invent movement.
-// - Search Console data lags a few days, so it covers an earlier window than GA4. Mention that once if the shift is above 0.
-// - Clicks and impressions are whole numbers. Round other numbers sensibly.
-
-// Write three parts in exactly this format:
-// <slack>
-// For the internal team, in Slack mrkdwn (single *asterisks* for bold, • for bullets), under 900 characters: one headline line, 3 to 5 bullets on the biggest changes, one line on what to check next.
-// </slack>
-// <email_subject>
-// A short, plain subject line.
-// </email_subject>
-// <email_body>
-// For the client contact, plain text with no markdown, 150 to 250 words, friendly and clear: what happened, the likely reasons, and one suggested next step based only on the data. Start with "Hello," and end with "Regards,".
-// </email_body>
-
-// Facts:
-// ${JSON.stringify(facts)}`;
-
-//   const msg = await anthropic.messages.create({
-//     model: 'claude-sonnet-5',
-//     max_tokens: 2500,
-//     thinking: { type: 'disabled' },
-//     messages: [{ role: 'user', content: prompt }],
-//   });
-//   const text = msg.content.find(b => b.type === 'text')?.text || '';
-//   if (!text) throw new Error('Claude returned no text.');
-//   return parseDigest(text, client.name);
-// }
-
-// ---------- Weekly drafts (safe to call any number of times) ----------
-// Week = Monday to Sunday in IST. One draft per client per week.
 
 const DIGEST_TAGS = ['slack', 'email_subject', 'email_summary', 'email_changes', 'email_linkedin', 'email_next'];
 
@@ -1437,7 +1370,7 @@ async function writeDigest(client, cmp) {
 
 Write in exactly this format:
 <slack>
-For the internal team, in Slack mrkdwn (single *asterisks* for bold, • for bullets), under 900 characters: one headline line, 3 to 5 bullets on the biggest changes (mention LinkedIn only if the "linkedin" fact exists; never mention LinkedIn otherwise), one line on what to check next.
+For the internal team, in Slack mrkdwn (single *asterisks* for bold, • for bullets), under 900 characters: one headline line, 3 to 5 bullets on the biggest changes (include LinkedIn if present), one line on what to check next.
 </slack>
 <email_subject>
 A short, plain subject line.
@@ -1470,6 +1403,8 @@ ${JSON.stringify(facts)}`;
   return { slackText: parsed.slackText, emailSubject: parsed.emailSubject, emailBody: assembleEmail(client, cmp, parsed.parts) };
 }
 
+// ---------- Weekly drafts (safe to call any number of times) ----------
+// Week = Monday to Sunday in IST. One draft per client per week.
 function currentWeekKey() {
   const ist = new Date(Date.now() + 330 * 60000);
   const sinceMonday = (ist.getUTCDay() + 6) % 7;
@@ -1493,12 +1428,13 @@ async function createWeeklyDrafts({ clientId = null, force = false } = {}) {
 
         const cmp = await buildComparison(client, { days: 7 });
         const text = await writeDigest(client, cmp);
-        await Digest.findOneAndUpdate(
+        const saved = await Digest.findOneAndUpdate(
           { clientId: client._id, weekKey },
-          { $set: { ...text, range: { start: cmp.range.start, end: cmp.range.end }, status: 'draft', delivery: {}, approvedBy: null, sentAt: null } },
-          { upsert: true }
+          { $set: { ...text, range: { start: cmp.range.start, end: cmp.range.end }, status: 'draft', delivery: {}, teamDelivery: {}, approvedBy: null, sentAt: null } },
+          { upsert: true, new: true }
         );
         console.log(`Digest draft ready: ${client.name} (${weekKey})`);
+        if (!force) await sendTeamCopy(saved, client); // the team copy goes out automatically; tests and regenerated drafts never email the team
       } catch (e) {
         console.error(`Digest failed for ${client.name}:`, e.message);
       }
@@ -1520,6 +1456,7 @@ app.get('/api/delivery', requireAuth, requireAdmin, async (req, res) => {
     hasWebhook: !!c.slackWebhookUrl,
     webhookHint: c.slackWebhookUrl ? `…${c.slackWebhookUrl.slice(-6)}` : '',
     emailRecipients: c.emailRecipients || [],
+    teamEmails: c.teamEmails || [],
     loginUsername: c.loginUsername || '',
     hasLoginPassword: !!c.loginPasswordEnc,
   })));
@@ -1530,20 +1467,20 @@ app.put('/api/clients/:id/delivery', requireAuth, requireAdmin, async (req, res)
   const client = await Client.findById(req.params.id);
   if (!client) return res.status(404).json({ message: 'Client not found.' });
 
-    // If models.js lacks a field, Mongoose silently drops it and the switch would look saved but never persist. Say so instead.
-  const fieldFor = { weeklyReport: 'weeklyReport', emailEnabled: 'emailEnabled', slackEnabled: 'slackEnabled', loginUsername: 'loginUsername', loginPassword: 'loginPasswordEnc' };
+  // If models.js lacks a field, Mongoose silently drops it and the switch would look saved but never persist. Say so instead.
+  const fieldFor = { teamEmails: 'teamEmails', weeklyReport: 'weeklyReport', emailEnabled: 'emailEnabled', slackEnabled: 'slackEnabled', loginUsername: 'loginUsername', loginPassword: 'loginPasswordEnc' };
   const missing = Object.entries(fieldFor).filter(([key, path]) => req.body[key] !== undefined && !Client.schema.path(path)).map(([, path]) => path);
   if (missing.length) {
     return res.status(500).json({ message: `models.js is missing these fields in clientSchema: ${missing.join(', ')}. Add them, push, and wait for Render to redeploy.` });
   }
-  
-  // const { slackWebhookUrl, emailRecipients, weeklyReport, emailEnabled, slackEnabled } = req.body;
-    const { slackWebhookUrl, emailRecipients, weeklyReport, emailEnabled, slackEnabled, loginUsername, loginPassword } = req.body;
+
+  const { slackWebhookUrl, emailRecipients, teamEmails, weeklyReport, emailEnabled, slackEnabled, loginUsername, loginPassword } = req.body;
 
   if (typeof weeklyReport === 'boolean') client.weeklyReport = weeklyReport;
   if (typeof emailEnabled === 'boolean') client.emailEnabled = emailEnabled;
   if (typeof slackEnabled === 'boolean') client.slackEnabled = slackEnabled;
-    if (typeof loginUsername === 'string') client.loginUsername = loginUsername.trim().slice(0, 100);
+
+  if (typeof loginUsername === 'string') client.loginUsername = loginUsername.trim().slice(0, 100);
   if (typeof loginPassword === 'string') {
     const pw = loginPassword.trim();
     if (pw.length > 200) return res.status(400).json({ message: 'That password is too long.' });
@@ -1567,7 +1504,13 @@ app.put('/api/clients/:id/delivery', requireAuth, requireAdmin, async (req, res)
     client.emailRecipients = list;
   }
 
-  const emailReady = client.emailEnabled !== false && (client.emailRecipients?.length || 0) > 0;
+  if (teamEmails !== undefined) {
+    const r = parseEmails(teamEmails);
+    if (r.error) return res.status(400).json({ message: `Team emails: ${r.error}` });
+    client.teamEmails = r.list;
+  }
+
+  const emailReady = client.emailEnabled !== false && ((client.emailRecipients?.length || 0) + (client.teamEmails?.length || 0)) > 0;
   const slackReady = client.slackEnabled !== false && !!client.slackWebhookUrl;
   if (client.weeklyReport === true && !emailReady && !slackReady) {
     return res.status(400).json({ message: 'Add at least one email recipient (with Email on), or a Slack webhook (with Slack on), before turning weekly reports on.' });
@@ -1599,17 +1542,12 @@ app.get('/api/digests', requireAuth, requireAdmin, async (req, res) => {
       slackConfigured: c?.slackEnabled !== false && !!c?.slackWebhookUrl,
       emailCount: c?.emailEnabled !== false ? (c?.emailRecipients?.length || 0) : 0,
       hasWebhook: !!c?.slackWebhookUrl,
+      teamCount: c?.emailEnabled !== false ? (c?.teamEmails?.length || 0) : 0,
+      teamDelivery: d.teamDelivery || {},
       weeklyReport: c?.weeklyReport === true,
       updatedAt: d.updatedAt,
     };
   }));
-});
-
-app.delete('/api/digests/:id', requireAuth, requireAdmin, async (req, res) => {
-  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
-  const d = await Digest.findOneAndDelete({ _id: req.params.id, status: 'discarded' });
-  if (!d) return res.status(409).json({ message: 'Only discarded drafts can be deleted.' });
-  res.json({ status: 'ok' });
 });
 
 app.patch('/api/digests/:id', requireAuth, requireAdmin, async (req, res) => {
@@ -1632,6 +1570,27 @@ app.post('/api/digests/:id/discard', requireAuth, requireAdmin, async (req, res)
   res.json({ status: 'ok' });
 });
 
+app.delete('/api/digests/:id', requireAuth, requireAdmin, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
+  const d = await Digest.findOneAndDelete({ _id: req.params.id, status: 'discarded' });
+  if (!d) return res.status(409).json({ message: 'Only discarded drafts can be deleted.' });
+  res.json({ status: 'ok' });
+});
+
+// Sends (or resends) the team copy for one draft. Works whatever the weekly-report switch says.
+app.post('/api/digests/:id/send-team', requireAuth, requireAdmin, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
+  const d = await Digest.findById(req.params.id);
+  if (!d) return res.status(404).json({ message: 'Digest not found.' });
+  const client = await Client.findById(d.clientId);
+  if (!client) return res.status(404).json({ message: 'The client for this digest no longer exists.' });
+  if (client.emailEnabled === false || !(client.teamEmails || []).length) {
+    return res.status(400).json({ message: 'No team emails are set for this client, or email is switched off. Check Delivery settings.' });
+  }
+  const status = await sendTeamCopy(d, client);
+  res.json({ status });
+});
+
 // Testing: sends a copy to an address you choose (and optionally to the client's Slack channel).
 // Never touches the digest's status, never reaches the client's email recipients.
 app.post('/api/digests/:id/test-send', requireAuth, requireAdmin, async (req, res) => {
@@ -1647,7 +1606,6 @@ app.post('/api/digests/:id/test-send', requireAuth, requireAdmin, async (req, re
   if (wantSlack && !client?.slackWebhookUrl) return res.status(400).json({ message: 'This client has no Slack webhook saved.' });
 
   const [emailRes, slackRes] = await Promise.allSettled([
-    
     email ? sendEmail({ to: [email], subject: `[TEST] ${d.emailSubject}`, text: `*** TEST: this was not sent to the client ***\n\n${finalEmailText(client || {}, d.emailBody, { masked: true })}` }) : Promise.resolve(),
     wantSlack ? sendSlack(client.slackWebhookUrl, `*[TEST, not the real report]*\n${d.slackText}`) : Promise.resolve(),
   ]);
@@ -1685,7 +1643,7 @@ app.post('/api/digests/:id/approve', requireAuth, requireAdmin, async (req, res)
     return release(400, 'Nothing to send to. Turn on Email (with recipients) or Slack (with a webhook) in Delivery settings.');
   }
 
-    let emailText = d.emailBody;
+  let emailText = d.emailBody;
   if (wantEmail) {
     try { emailText = finalEmailText(client, d.emailBody); } catch (e) { return release(500, e.message); }
   }
