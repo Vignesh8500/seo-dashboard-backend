@@ -931,6 +931,62 @@ async function buildComparison(client, query) {
       position: r.position ?? null,
     }));
 
+  const qPrevMap = new Map(qPrev.map(r => [r.keys?.[0] || '', r]));
+  const queryWatchCandidates = [...qCur]
+    .filter(r => {
+      const q = r.keys?.[0] || '';
+      const prev = qPrevMap.get(q);
+      const maxImpr = Math.max(r.impressions || 0, prev?.impressions || 0);
+      const maxClicks = Math.max(r.clicks || 0, prev?.clicks || 0);
+      return maxImpr >= 15 || maxClicks >= 3;
+    })
+    .map(r => {
+      const q = r.keys?.[0] || '';
+      const prev = qPrevMap.get(q);
+      return {
+        query: q,
+        clicks: r.clicks || 0,
+        prevClicks: prev?.clicks || 0,
+        impressions: r.impressions || 0,
+        prevImpressions: prev?.impressions || 0,
+        position: r.position ?? null,
+        prevPosition: prev?.position ?? null,
+        clickDelta: (r.clicks || 0) - (prev?.clicks || 0),
+      };
+    });
+
+  const highImprZeroClick = queryWatchCandidates
+    .filter(q => q.impressions >= 20 && q.clicks === 0)
+    .sort((a, b) => b.impressions - a.impressions)
+    .slice(0, 4);
+
+  const notableQueryMovers = queryWatchCandidates
+    .filter(q => Math.abs(q.clickDelta) >= 2)
+    .sort((a, b) => Math.abs(b.clickDelta) - Math.abs(a.clickDelta))
+    .slice(0, 4);
+
+  const pPrevMap = new Map(pPrev.map(r => [r.keys?.[0] || '', r]));
+  const pKeys = new Set([...pCur.map(r => r.keys?.[0] || ''), ...pPrev.map(r => r.keys?.[0] || '')]);
+  const pCurMap = new Map(pCur.map(r => [r.keys?.[0] || '', r]));
+  const topPageChanges = [...pKeys]
+    .filter(Boolean)
+    .map(url => {
+      const c = pCurMap.get(url);
+      const p = pPrevMap.get(url);
+      const clicks = c?.clicks || 0;
+      const prevClicks = p?.clicks || 0;
+      return {
+        page: pathOf(url),
+        clicks,
+        prevClicks,
+        impressions: c?.impressions || 0,
+        clickDelta: clicks - prevClicks,
+      };
+    })
+    .filter(x => Math.max(x.clicks, x.prevClicks) >= 2 && Math.abs(x.clickDelta) >= 2)
+    .sort((a, b) => Math.abs(b.clickDelta) - Math.abs(a.clickDelta))
+    .slice(0, 4);
+
   const body = {
     range,
     gscRange: g,
@@ -941,6 +997,9 @@ async function buildComparison(client, query) {
     linkedin: buildLinkedIn(liCur, liPrev),
     workDone,
     topQueries,
+    highImprZeroClick,
+    notableQueryMovers,
+    topPageChanges,
     queries: withWhy(findMovers(qCur, qPrev, t), t),
     pages: withWhy(findMovers(pCur, pPrev, t, blogOnly ? key => key.includes('/blog') : () => true), t),
   };
@@ -1079,45 +1138,68 @@ const pctTxt = p => (p == null ? 'new' : `${p > 0 ? '+' : ''}${p.toFixed(1)}%`);
 const mmss = sec => { const t = Math.round(sec || 0); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
 const dayTxt = s => new Date(`${s}T00:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 
-// Structured HTML email formatter: renders **semi-bold** spans, section labels in semi-bold, bullets, and links.
+// Structured HTML email formatter: renders GFM tables, [Title](url) links, **semi-bold** spans, and bullet lists.
 function textToHtml(text) {
-  const formatInline = escaped => {
-    let out = escaped.replace(
-      /\*\*(.+?)\*\*/g,
-      '<strong style="font-weight:600;color:#111827">$1</strong>'
-    );
-    out = out.replace(
-      /(https?:\/\/[^\s<>"',;)]+)/g,
-      '<a href="$1" style="color:#2563eb;text-decoration:underline;word-break:break-word">$1</a>'
-    );
-    return out;
+  const formatInline = raw => {
+    const tokens = String(raw).split(/(\[[^\]]+\]\(https?:\/\/[^)\s]+\)|\*\*[^*]+\*\*|https?:\/\/[^\s<>"',;)]+)/g);
+    return tokens.map(tok => {
+      const mdLink = tok.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/);
+      if (mdLink) {
+        return `<a href="${escapeHtml(mdLink[2])}" style="color:#2563eb;text-decoration:underline">${escapeHtml(mdLink[1])}</a>`;
+      }
+      if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+        return `<strong style="font-weight:600;color:#111827">${escapeHtml(tok.slice(2, -2))}</strong>`;
+      }
+      if (/^https?:\/\//.test(tok)) {
+        return `<a href="${escapeHtml(tok)}" style="color:#2563eb;text-decoration:underline;word-break:break-word">${escapeHtml(tok)}</a>`;
+      }
+      return escapeHtml(tok);
+    }).join('');
   };
 
-  const SECTION_RE = /^(Work completed|UAE organic search|Organic search|[A-Z]{2,3} organic search|What changed|Next week|Next month|View dashboard):(.*)$/i;
+  const lines = String(text).split(/\r?\n/);
+  const blocks = [];
+  let i = 0;
 
-  const body = String(text).split(/\r?\n/).map(raw => {
-    const trimmed = raw.trim();
-    if (!trimmed) return '<div style="height:10px"></div>';
-
-    if (/^[A-Z][A-Z0-9 &'()\/,.\-–—]{2,48}$/.test(trimmed)) {
-      return `<div style="margin:18px 0 6px;padding-bottom:4px;border-bottom:1px solid #e5e7eb;font-weight:600;font-size:13px;letter-spacing:0.04em;color:#111827">${escapeHtml(trimmed)}</div>`;
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      i++;
+      continue;
     }
 
-    const sec = trimmed.match(SECTION_RE);
-    if (sec) {
-      const label = escapeHtml(`${sec[1]}:`);
-      const rest = formatInline(escapeHtml(sec[2].trim()));
-      return `<div style="margin:10px 0;line-height:1.6"><strong style="font-weight:600;color:#111827">${label}</strong>${rest ? ` ${rest}` : ''}</div>`;
+    // Markdown pipe table
+    if (trimmed.startsWith('|') && i + 1 < lines.length && /^\|[\s:|-]+\|?$/.test(lines[i + 1].trim())) {
+      const parseCells = row => row.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+      const headers = parseCells(trimmed);
+      i += 2;
+      const bodyRows = [];
+      while (i < lines.length && lines[i].trim().startsWith('|')) {
+        bodyRows.push(parseCells(lines[i]));
+        i++;
+      }
+      const ths = headers.map(h => `<th style="border:1px solid #d1d5db;padding:8px 12px;text-align:left;font-weight:600;background:#f9fafb;color:#111827">${formatInline(h)}</th>`).join('');
+      const trs = bodyRows.map(r => `<tr>${r.map(c => `<td style="border:1px solid #d1d5db;padding:8px 12px;color:#1f2937">${formatInline(c)}</td>`).join('')}</tr>`).join('');
+      blocks.push(`<table style="border-collapse:collapse;width:100%;margin:10px 0 14px;font-size:13.5px"><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`);
+      continue;
     }
 
-    const line = escapeHtml(trimmed);
-    if (line.startsWith('• ')) {
-      return `<div style="margin:4px 0;padding-left:16px;text-indent:-12px">${formatInline(line)}</div>`;
+    // Bullet list
+    if (trimmed.startsWith('• ')) {
+      const items = [];
+      while (i < lines.length && lines[i].trim().startsWith('• ')) {
+        items.push(`<li style="margin:4px 0">${formatInline(lines[i].trim().slice(2).trim())}</li>`);
+        i++;
+      }
+      blocks.push(`<ul style="margin:6px 0 12px;padding-left:20px;color:#1f2937">${items.join('')}</ul>`);
+      continue;
     }
-    return `<div style="margin:6px 0">${formatInline(line)}</div>`;
-  }).join('');
 
-  return `<div style="background:#f8fafc;padding:24px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;font-size:14px;line-height:1.6;color:#1f2937"><div style="max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;padding:24px 28px">${body}</div></div>`;
+    blocks.push(`<div style="margin:6px 0;line-height:1.6">${formatInline(trimmed)}</div>`);
+    i++;
+  }
+
+  return `<div style="background:#f8fafc;padding:24px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;font-size:14px;line-height:1.6;color:#1f2937"><div style="max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;padding:24px 28px">${blocks.join('')}</div></div>`;
 }
 
 function normalizeSiteOrigin(siteUrl) {
@@ -1419,24 +1501,9 @@ function decryptSecret(packed) {
   }
 }
 
-// Added only when client has one-time onboarding credentials configured.
-function emailFooter(client, { masked = false } = {}) {
-  const url = clean(process.env.DASHBOARD_URL).replace(/\/+$/, '');
-  const user = String(client.loginUsername || '').trim();
-  const hasPw = !!client.loginPasswordEnc;
-  if (!user && !hasPw) return '';
-  const lines = ['DASHBOARD ACCESS'];
-  if (url) lines.push(`Dashboard: ${url}/dashboard/${client._id}`);
-  if (user) lines.push(`Username: ${user}`);
-  if (hasPw) lines.push(`Password: ${masked ? '(shown in the real email)' : decryptSecret(client.loginPasswordEnc)}`);
-  return lines.join('\n');
-}
-
-function finalEmailText(client, body, opts = {}) {
-  const text = String(body || '').trimEnd();
-  const includeLogin = opts.includeLogin !== false;
-  const footer = includeLogin ? emailFooter(client, opts) : '';
-  return [text, footer].filter(Boolean).join('\n\n');
+// Dashboard access (username/password) removed; only the dashboard link is shared inside the report body.
+function finalEmailText(_client, body) {
+  return String(body || '').trimEnd();
 }
 
 // ---------- Team copy: identical format to the client email ----------
@@ -1450,7 +1517,7 @@ async function sendTeamCopy(d, client) {
     await sendEmail({
       to,
       subject: d.emailSubject,
-      text: finalEmailText(client, d.emailBody, { includeLogin: false }),
+      text: finalEmailText(client, d.emailBody),
     });
   } catch (e) {
     status = 'failed';
@@ -1583,101 +1650,160 @@ function linkedinFacts(li) {
 }
 
 function shortRangeTxt(start, end) {
+  const s = new Date(`${start}T00:00:00Z`);
+  const e = new Date(`${end}T00:00:00Z`);
+  if (s.getUTCFullYear() === e.getUTCFullYear() && s.getUTCMonth() === e.getUTCMonth()) {
+    return `${dayTxt(start)}–${e.getUTCDate()}`;
+  }
   return `${dayTxt(start)}–${dayTxt(end)}`;
 }
 
-function workCompletedLine(cmp) {
+function contentUpdatesLines(cmp, reportType) {
   const wd = cmp.workDone;
+  const periodWord = reportType === 'monthly' ? 'this month' : 'this week';
+  const lines = ['**Content and page updates**'];
   if (!wd || !wd.connected) {
-    return 'Work completed: No Webflow/WordPress work log connected yet.';
+    lines.push('No Webflow/WordPress work log connected yet.');
+    return lines;
   }
   const pub = wd.published || [];
   const upd = wd.updated || [];
   if (!pub.length && !upd.length) {
-    return 'Work completed: No new pages published or existing pages updated during this period.';
+    lines.push(`No new pages published or existing pages optimized ${periodWord}.`);
+    return lines;
   }
-  const parts = [];
   if (pub.length) {
-    parts.push(`Published **${pub.length} ${pub.length === 1 ? 'new page/post' : 'new pages/posts'}**`);
+    lines.push(`**Published (${pub.length}):**`);
+    for (const item of pub.slice(0, 10)) {
+      lines.push(`• [${item.title || item.url}](${item.url})`);
+    }
+    if (upd.length) lines.push('');
   }
   if (upd.length) {
-    parts.push(`optimized **${upd.length} existing ${upd.length === 1 ? 'page' : 'pages'}**`);
+    lines.push(`**Optimized (${upd.length}):**`);
+    for (const item of upd.slice(0, 10)) {
+      lines.push(`• [${item.title || item.url}](${item.url})`);
+    }
   }
-  const links = [...pub, ...upd].slice(0, 8).map(i => i.url).filter(Boolean).join(', ');
-  return `Work completed: ${parts.join(' and ')}${links ? `: ${links}` : '.'}`;
+  return lines;
 }
 
-function organicSearchLine(cmp) {
+function searchSectionLines(cmp, reportType) {
   const g = cmp.gscRange || cmp.range;
   const t = cmp.totals;
-  const label = cmp.searchCountry === 'ARE'
+  const regionLabel = cmp.searchCountry === 'ARE'
     ? 'UAE organic search'
     : cmp.searchCountry
       ? `${cmp.searchCountry} organic search`
       : 'Organic search';
 
+  const curCol = reportType === 'monthly' ? 'This month' : 'This week';
+  const prevCol = reportType === 'monthly' ? 'Previous month' : 'Previous week';
   const curDates = shortRangeTxt(g.start, g.end);
   const prevDates = shortRangeTxt(g.prevStart, g.prevEnd);
-  const top = (cmp.topQueries || []).slice(0, 3);
-  const priorityStr = top.length
-    ? ` Priority queries: ${top.map(q => `${q.query} — **${n0(q.clicks)} clicks / ${n0(q.impressions)} impressions**`).join('; ')}.`
-    : '';
+  const posCur = t.position.cur == null ? 'n/a' : t.position.cur.toFixed(1);
+  const posPrev = t.position.prev == null ? 'n/a' : t.position.prev.toFixed(1);
 
-  return `${label}: Search Console’s latest complete period, **${curDates}**, recorded **${n0(t.clicks.cur)} clicks** and **${n0(t.impressions.cur)} impressions**, compared with ${prevDates} (**${n0(t.clicks.prev)} clicks** and **${n0(t.impressions.prev)} impressions**).${priorityStr}`;
+  return [
+    `**${regionLabel}**`,
+    `${curDates}, compared with ${prevDates}:`,
+    '',
+    `| Metric | ${curCol} | ${prevCol} |`,
+    '| --- | --- | --- |',
+    `| Clicks | ${n0(t.clicks.cur)} | ${n0(t.clicks.prev)} |`,
+    `| Impressions | ${n0(t.impressions.cur)} | ${n0(t.impressions.prev)} |`,
+    `| Average position | ${posCur} | ${posPrev} |`,
+  ];
 }
 
-function fallbackWhatChanged(cmp, reportType) {
+function fallbackNarration(cmp, reportType) {
   const t = cmp.totals;
   const noun = reportType === 'monthly' ? 'this month' : 'this week';
-  const cPct = t.clicks.changePct;
+  const prevNoun = reportType === 'monthly' ? 'last month' : 'last week';
   const iPct = t.impressions.changePct;
-  const pd = t.position.delta;
-  const flatClicks = cPct != null && Math.abs(cPct) < 5;
-  const flatImpr = iPct != null && Math.abs(iPct) < 5;
-  const flatPos = pd == null || Math.abs(pd) < 0.5;
-  if (flatClicks && flatImpr && flatPos) {
-    return `No material change ${noun}.`;
-  }
-  const posPart = t.position.cur != null && t.position.prev != null
-    ? ` and average position moved from **${t.position.prev.toFixed(1)}** to **${t.position.cur.toFixed(1)}**`
+  const imprDesc = iPct != null && Math.abs(iPct) < 8
+    ? `Impressions were close to ${prevNoun}.`
+    : (t.impressions.cur >= t.impressions.prev
+      ? `Impressions were higher than ${prevNoun}.`
+      : `Impressions were lower than ${prevNoun}.`);
+
+  const clickDiff = t.clicks.cur - t.clicks.prev;
+  const clickDesc = Math.abs(clickDiff) <= 1
+    ? `Clicks were steady (${n0(t.clicks.cur)}).`
+    : clickDiff > 0
+      ? `Clicks were higher (${n0(t.clicks.cur)} compared with ${n0(t.clicks.prev)} ${prevNoun}).`
+      : `Clicks were lower (${n0(t.clicks.cur)} compared with ${n0(t.clicks.prev)} ${prevNoun}).`;
+
+  const topPage = cmp.topPageChanges?.[0];
+  const pageNote = topPage
+    ? ` ${topPage.page === '/' ? 'The homepage' : topPage.page} showed the largest page-level change: ${n0(topPage.clicks)} clicks ${noun}, compared with ${n0(topPage.prevClicks)} ${prevNoun}.`
     : '';
-  return `Impressions changed by **${pctTxt(iPct)}** (${n0(t.impressions.prev)} to ${n0(t.impressions.cur)}), clicks moved from **${n0(t.clicks.prev)}** to **${n0(t.clicks.cur)}**${posPart}.`;
+
+  return `${imprDesc} ${clickDesc}${pageNote} We’ll review the longer-term trend before drawing conclusions about the cause.`;
 }
 
-function fallbackNextSteps(cmp) {
-  const topLoser = cmp.queries.clickLosers[0] || cmp.queries.positionDown[0];
-  if (topLoser) {
-    return `Review ranking and snippet CTR for "${topLoser.key}" and refresh priority landing pages.`;
+function fallbackQueriesToWatch(cmp, reportType) {
+  const noun = reportType === 'monthly' ? 'this month' : 'this week';
+  const prevNoun = reportType === 'monthly' ? 'last month' : 'last week';
+  const lines = [];
+  for (const q of (cmp.highImprZeroClick || []).slice(0, 2)) {
+    lines.push(`• “${q.query}” — ${n0(q.impressions)} impressions, 0 clicks. Worth reviewing the relevant page and search listing if this matches the target audience.`);
   }
-  return 'Continue publishing target content and monitoring priority search queries.';
+  for (const q of (cmp.notableQueryMovers || []).slice(0, 2)) {
+    if (lines.length >= 3) break;
+    lines.push(`• “${q.query}” — ${n0(q.clicks)} clicks ${noun}, compared with ${n0(q.prevClicks)} ${prevNoun}; ${n0(q.impressions)} impressions ${noun}.`);
+  }
+  if (!lines.length) {
+    lines.push(`• No single query had enough search volume to flag a priority change ${noun}.`);
+  }
+  return lines;
 }
 
-function defaultEmailSubject(client, cmp, reportType) {
-  const kind = reportType === 'monthly' ? 'monthly' : 'weekly';
-  return `${client.name} SEO ${kind} update | ${shortRangeTxt(cmp.range.start, cmp.range.end)}`;
+function fallbackNextSteps(cmp, reportType) {
+  const opp = cmp.highImprZeroClick?.[0];
+  if (opp) {
+    return `Review the target page and search listing for “${opp.query}”, and monitor core pages over a longer period.`;
+  }
+  return `Continue tracking core search terms and reviewing content performance over ${reportType === 'monthly' ? 'the coming month' : 'a longer period'}.`;
 }
 
-// Structured report format: exact same clean format for both team and clients.
+function defaultEmailSubject(client, cmp) {
+  return `${client.name} SEO update | ${shortRangeTxt(cmp.range.start, cmp.range.end)}`;
+}
+
+// Structured report format: identical clean format for both team and clients.
 function assembleEmail(client, cmp, p, reportType = 'weekly') {
   const nextLabel = reportType === 'monthly' ? 'Next month:' : 'Next week:';
+  const regionWatch = cmp.searchCountry === 'ARE'
+    ? 'UAE queries to watch'
+    : cmp.searchCountry
+      ? `${cmp.searchCountry} queries to watch`
+      : 'Queries to watch';
   const baseUrl = clean(process.env.DASHBOARD_URL).replace(/\/+$/, '');
   const dashboardLink = baseUrl ? `${baseUrl}/dashboard/${client._id}` : '';
+  const signature = clean(process.env.EMAIL_SIGNATURE) || 'Digi-tx Team';
+
+  const watchLines = p.queriesToWatch
+    ? p.queriesToWatch.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+    : fallbackQueriesToWatch(cmp, reportType);
 
   const lines = [
     'Hi,',
+    ...contentUpdatesLines(cmp, reportType),
     '',
-    workCompletedLine(cmp),
+    ...searchSectionLines(cmp, reportType),
     '',
-    organicSearchLine(cmp),
+    p.whatChanged || fallbackNarration(cmp, reportType),
+    `**${regionWatch}**`,
+    ...watchLines,
     '',
-    `What changed: ${p.whatChanged || fallbackWhatChanged(cmp, reportType)}`,
-    '',
-    `${nextLabel} ${p.nextSteps || fallbackNextSteps(cmp)}`,
+    `**${nextLabel}** ${p.nextSteps || fallbackNextSteps(cmp, reportType)}`,
   ];
 
   if (dashboardLink) {
-    lines.push('', `View dashboard: ${dashboardLink}`);
+    lines.push(`[View the SEO dashboard](${dashboardLink})`);
   }
+  lines.push(`Best,\n${signature}`);
   return lines.join('\n').trimEnd();
 }
 
@@ -1689,42 +1815,29 @@ function digestFacts(client, cmp, reportType = 'weekly') {
   const totals = Object.fromEntries(Object.entries(cmp.totals).map(([k, v]) => [
     k,
     k === 'position'
-      ? { current: r1(v.cur), previous: r1(v.prev), improvedBy: r1(v.delta) }
+      ? { current: r1(v.cur), previous: r1(v.prev) }
       : { current: r1(v.cur), previous: r1(v.prev), changePct: r1(v.changePct) },
   ]));
-  const row = (i, isPage) => ({
-    item: isPage ? pathOf(i.key) : i.key,
-    clicks: i.clicks, previousClicks: i.prevClicks,
-    impressions: i.impressions, previousImpressions: i.prevImpressions,
-    position: r1(i.position), previousPosition: r1(i.prevPosition),
-    likelyCause: i.why.cause, confidence: i.why.confidence,
-  });
-  const top = (arr, isPage) => arr.slice(0, 6).map(i => row(i, isPage));
   return {
     client: client.name,
     reportType,
     searchRegion: cmp.searchCountry || 'Global',
-    period: `${cmp.range.start} to ${cmp.range.end}`,
-    previousPeriod: `${cmp.range.prevStart} to ${cmp.range.prevEnd}`,
     searchConsolePeriod: `${cmp.gscRange.start} to ${cmp.gscRange.end}`,
     searchConsolePreviousPeriod: `${cmp.gscRange.prevStart} to ${cmp.gscRange.prevEnd}`,
     totals,
-    topQueries: cmp.topQueries || [],
-    likelyCausesForTotals: cmp.explanations,
-    queries: {
-      rankingUp: top(cmp.queries.positionUp), rankingDown: top(cmp.queries.positionDown),
-      gainingClicks: top(cmp.queries.clickWinners), losingClicks: top(cmp.queries.clickLosers),
-    },
-    pages: { gainingClicks: top(cmp.pages.clickWinners, true), losingClicks: top(cmp.pages.clickLosers, true) },
+    topPageChanges: cmp.topPageChanges || [],
+    highImpressionZeroClickQueries: cmp.highImprZeroClick || [],
+    notableQueryMovers: cmp.notableQueryMovers || [],
+    topQueries: (cmp.topQueries || []).filter(q => q.impressions >= 15 || q.clicks >= 3),
     workDone: cmp.workDone?.connected ? {
       platform: cmp.workDone.platform,
-      published: (cmp.workDone.published || []).slice(0, 10).map(x => ({ title: x.title, url: x.url, type: x.type, date: x.date })),
-      updated: (cmp.workDone.updated || []).slice(0, 10).map(x => ({ title: x.title, url: x.url, type: x.type, date: x.date })),
+      published: (cmp.workDone.published || []).slice(0, 10).map(x => ({ title: x.title, url: x.url })),
+      updated: (cmp.workDone.updated || []).slice(0, 10).map(x => ({ title: x.title, url: x.url })),
     } : null,
   };
 }
 
-const DIGEST_TAGS = ['slack', 'what_changed', 'next_steps'];
+const DIGEST_TAGS = ['slack', 'what_changed', 'queries_to_watch', 'next_steps'];
 
 function parseDigest(text) {
   const any = DIGEST_TAGS.join('|');
@@ -1737,6 +1850,7 @@ function parseDigest(text) {
     slackText: clean2(grab('slack')) || clean2(text).slice(0, 900),
     parts: {
       whatChanged: clean2(grab('what_changed')),
+      queriesToWatch: clean2(grab('queries_to_watch')),
       nextSteps: clean2(grab('next_steps')),
     },
   };
@@ -1745,26 +1859,33 @@ function parseDigest(text) {
 async function writeDigest(client, cmp, reportType = 'weekly') {
   const facts = digestFacts(client, cmp, reportType);
   const periodWord = reportType === 'monthly' ? 'this month' : 'this week';
+  const prevWord = reportType === 'monthly' ? 'last month' : 'last week';
   const nextWord = reportType === 'monthly' ? 'next month' : 'next week';
-  const subject = defaultEmailSubject(client, cmp, reportType);
+  const subject = defaultEmailSubject(client, cmp);
 
-  let parsed = { slackText: '', parts: { whatChanged: '', nextSteps: '' } };
+  let parsed = { slackText: '', parts: { whatChanged: '', queriesToWatch: '', nextSteps: '' } };
   try {
-    const prompt = `You write two concise sections of a ${reportType} SEO update for "${client.name}" (plus a brief Slack summary). Use ONLY the facts in the JSON. Rules:
-- Be concise, factual, and executive-ready.
-- Wrap key metrics/numbers in **double asterisks** so they render semi-bold (e.g. **+1.4%**, **53** to **27**, **13.7** to **18.7**).
-- Do not mention AI Overviews, competitors, greetings, headings, or sign-offs.
-- Clicks and impressions are whole numbers. Round positions to 1 decimal place.
+    const prompt = `You write concise, plain-language sections of a ${reportType} SEO update for "${client.name}" (plus a brief Slack summary). Use ONLY the facts in the JSON.
+
+Critical style & accuracy rules:
+- Softened, factual narration: describe what happened in plain terms (e.g., "Impressions were close to ${prevWord}. Clicks were lower...", "average position was 16.5 compared with 15.2"). NEVER use dramatic or alarmist phrasing such as "dropped sharply", "plunged", "worsened", "ranking drop", or "critical".
+- Never call a 1-impression query a priority or worth watching. Only highlight queries with meaningful volume (e.g., from highImpressionZeroClickQueries or notableQueryMovers with >= 15 impressions or >= 3 clicks).
+- If topPageChanges has a clear leader (e.g., "/" = homepage), cite it calmly (e.g., "with the homepage showing the largest page-level change: 1 click ${periodWord}, compared with 16 ${prevWord}").
+- Close the narration calmly when data is small or noisy (e.g., "We’ll review the longer-term trend before drawing conclusions about the cause.").
+- Do not mention AI Overviews, competitors, greetings, tables, or sign-offs.
 
 Write in exactly this format:
 <slack>
-In Slack mrkdwn (single *asterisks* for bold, • for bullets), under 800 characters: headline for "${subject}", 3 bullets covering work completed, organic search clicks/impressions, and top change, plus 1 line on ${nextWord}.
+In Slack mrkdwn (single *asterisks* for bold, • for bullets), under 800 characters: headline for "${subject}", 3 brief bullets covering content updates, organic search clicks/impressions, and queries to watch, plus 1 line on ${nextWord}.
 </slack>
 <what_changed>
-1 to 2 plain sentences with one evidence-based observation from the data (or literally "No material change ${periodWord}." if clicks, impressions, and position barely moved). Example style: "Impressions were nearly flat (**+1.4%**), but clicks fell from **53** to **27** and average position moved from **13.7** to **18.7**. We’re checking which queries and pages drove the change."
+2 to 3 plain sentences summarizing clicks, impressions, notable page-level change (if any in topPageChanges), and a calm takeaway. Do not repeat a table.
 </what_changed>
+<queries_to_watch>
+1 to 3 bullet lines, each starting with "• " (e.g. • “Buy email security software” — 248 impressions, 0 clicks. If this matches ${client.name}’s target audience, we’ll review the relevant page and search listing.). Only use queries from highImpressionZeroClickQueries or notableQueryMovers; if both are empty, write one bullet saying no query had enough volume to flag ${periodWord}.
+</queries_to_watch>
 <next_steps>
-1 to 2 specific, concrete SEO priorities for ${nextWord} based only on the data (no bullet prefix needed if 1-2 sentences, or concise single line).
+1 concise, practical priority sentence for ${nextWord} based only on the data.
 </next_steps>
 
 Facts:
@@ -1782,7 +1903,7 @@ ${JSON.stringify(facts)}`;
     console.error(`Claude digest write failed for ${client.name}, using deterministic fallback:`, e.message);
   }
 
-  const slackFallback = `*${subject}*\n• ${organicSearchLine(cmp).replace(/\*\*/g, '*')}\n• ${parsed.parts.whatChanged || fallbackWhatChanged(cmp, reportType).replace(/\*\*/g, '*')}`;
+  const slackFallback = `*${subject}*\n• Clicks: ${n0(cmp.totals.clicks.cur)} (prev ${n0(cmp.totals.clicks.prev)}) · Impressions: ${n0(cmp.totals.impressions.cur)}\n• ${parsed.parts.whatChanged || fallbackNarration(cmp, reportType)}`;
   return {
     slackText: parsed.slackText || slackFallback.slice(0, 900),
     emailSubject: subject.slice(0, 200),
@@ -1834,21 +1955,12 @@ async function deliverToClient(d, client, actorUsername) {
     return release(400, 'Nothing to send to. Turn on Email (with recipients) or Slack (with a webhook) in Delivery settings.');
   }
 
-  let emailText = claimed.emailBody;
-  if (wantEmail) {
-    try { emailText = finalEmailText(client, claimed.emailBody, { includeLogin: true }); }
-    catch (e) { return release(500, e.message); }
-  }
+  const emailText = finalEmailText(client, claimed.emailBody);
 
   const [slackRes, emailRes] = await Promise.allSettled([
     wantSlack ? sendSlack(client.slackWebhookUrl, claimed.slackText) : Promise.resolve(),
     wantEmail ? sendEmail({ to: client.emailRecipients, subject: claimed.emailSubject, text: emailText }) : Promise.resolve(),
   ]);
-
-  // The dashboard password is for one email only: once it has been delivered, delete it from the server.
-  if (wantEmail && emailRes.status === 'fulfilled' && client.loginPasswordEnc) {
-    await Client.updateOne({ _id: client._id }, { $set: { loginPasswordEnc: '' } });
-  }
 
   const set = {};
   const record = (name, wanted, r) => {
