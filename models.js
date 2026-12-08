@@ -8,9 +8,14 @@ const clientSchema = new mongoose.Schema({
   slackWebhookUrl: { type: String, default: '' },
   emailRecipients: { type: [String], default: [] },
   weeklyReport: { type: Boolean, default: false },
+  monthlyReport: { type: Boolean, default: false },
+  autoSendToClient: { type: Boolean, default: false },
+  searchCountry: { type: String, default: 'ARE' },
   emailEnabled: { type: Boolean, default: true },
   slackEnabled: { type: Boolean, default: true },
   status: { type: String, default: 'pending' },
+  cmsPlatform: { type: String, enum: ['webflow', 'wordpress', null], default: null },
+  cmsApiKeyEnc: { type: String, default: '' },
   loginUsername: { type: String, default: '' },
   loginPasswordEnc: { type: String, default: '' },
   teamEmails: { type: [String], default: [] },
@@ -38,6 +43,7 @@ const User = mongoose.model('User', userSchema);
 
 const digestSchema = new mongoose.Schema({
   clientId: { type: mongoose.Schema.Types.ObjectId, ref: 'Client', required: true },
+  reportType: { type: String, enum: ['weekly', 'monthly'], default: 'weekly' },
   weekKey: { type: String, required: true },
   range: { start: String, end: String },
   status: { type: String, enum: ['draft', 'sending', 'sent', 'failed', 'discarded'], default: 'draft' },

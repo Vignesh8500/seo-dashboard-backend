@@ -209,6 +209,13 @@ async function refreshClient(client) {
     getPageKeywords(client.gscSiteUrl).catch(e => { console.error(`Page keywords failed for ${client.name}:`, e.message); return {}; }),
   ]);
 
+  const cmsEnd = fmtDate(new Date());
+  const cmsStart = fmtDate(addDays(parseDate(cmsEnd), -27));
+  const workDone = await getCmsWorkDone(client, cmsStart, cmsEnd).catch(e => {
+    console.error(`CMS fetch failed for ${client.name}:`, e.message);
+    return { connected: !!client.cmsApiKeyEnc, platform: client.cmsPlatform || null, published: [], updated: [], error: e.message };
+  });
+
   let domain = null;
   let semrushStatus = 'not_added';
   if (client.semrushDomain) {
@@ -231,7 +238,7 @@ async function refreshClient(client) {
     };
   });
 
-  const data = { traffic, search, events, indexing, acquisition, devices, countries, blogPages, domain, semrushStatus };
+  const data = { traffic, search, events, indexing, acquisition, devices, countries, blogPages, domain, semrushStatus, workDone };
   const insights = await generateInsights(data);
 
   await Snapshot.findOneAndUpdate(
@@ -600,11 +607,18 @@ async function getGa4Totals(propertyId, start, end) {
 }
 
 // No dimensions = one totals row. With dimensions, pages through up to 75k rows.
-async function gscQuery(siteUrl, start, end, dimensions = []) {
+async function gscQuery(siteUrl, start, end, dimensions = [], country = null) {
   const authClient = await googleAuth.getClient();
   const sc = google.searchconsole({ version: 'v1', auth: authClient });
   const PAGE = 25000;
   const rows = [];
+  const countryFilter = country && country !== 'ALL'
+    ? {
+        dimensionFilterGroups: [{
+          filters: [{ dimension: 'country', operator: 'equals', expression: String(country).toUpperCase() }],
+        }],
+      }
+    : {};
   for (let startRow = 0; startRow < PAGE * 3; startRow += PAGE) {
     const res = await sc.searchanalytics.query({
       siteUrl,
@@ -614,6 +628,7 @@ async function gscQuery(siteUrl, start, end, dimensions = []) {
         rowLimit: PAGE,
         startRow,
         ...(dimensions.length ? { dimensions } : {}),
+        ...countryFilter,
       },
     });
     const batch = res.data.rows || [];
@@ -855,8 +870,10 @@ async function buildComparison(client, query) {
     minImpressions: clampNum(query.minImpressions, 20, 1, 100000),
   };
   const blogOnly = query.blogOnly === true || query.blogOnly === 'true';
+  const rawCountry = typeof query.country === 'string' ? query.country.trim().toUpperCase() : '';
+  const searchCountry = rawCountry && rawCountry !== 'ALL' ? rawCountry : null;
 
-  const cacheKey = JSON.stringify([client._id, range, t, blogOnly]);
+  const cacheKey = JSON.stringify([client._id, range, t, blogOnly, searchCountry]);
   const hit = compareCache.get(cacheKey);
   if (hit && Date.now() - hit.at < COMPARE_CACHE_MS) return hit.body;
 
@@ -864,19 +881,26 @@ async function buildComparison(client, query) {
   const [gaCur, gaPrev, gscTotCur, gscTotPrev, qCur, qPrev, pCur, pPrev] = await Promise.all([
     getGa4Totals(client.ga4PropertyId, range.start, range.end),
     getGa4Totals(client.ga4PropertyId, range.prevStart, range.prevEnd),
-    gscQuery(client.gscSiteUrl, g.start, g.end),
-    gscQuery(client.gscSiteUrl, g.prevStart, g.prevEnd),
-    gscQuery(client.gscSiteUrl, g.start, g.end, ['query']),
-    gscQuery(client.gscSiteUrl, g.prevStart, g.prevEnd, ['query']),
-    gscQuery(client.gscSiteUrl, g.start, g.end, ['page']),
-    gscQuery(client.gscSiteUrl, g.prevStart, g.prevEnd, ['page']),
+    gscQuery(client.gscSiteUrl, g.start, g.end, [], searchCountry),
+    gscQuery(client.gscSiteUrl, g.prevStart, g.prevEnd, [], searchCountry),
+    gscQuery(client.gscSiteUrl, g.start, g.end, ['query'], searchCountry),
+    gscQuery(client.gscSiteUrl, g.prevStart, g.prevEnd, ['query'], searchCountry),
+    gscQuery(client.gscSiteUrl, g.start, g.end, ['page'], searchCountry),
+    gscQuery(client.gscSiteUrl, g.prevStart, g.prevEnd, ['page'], searchCountry),
   ]);
 
-  // LinkedIn traffic from GA4. A failure here must never break the comparison.
-  const [liCur, liPrev] = await Promise.all([
-    getLinkedInTraffic(client.ga4PropertyId, range.start, range.end),
-    getLinkedInTraffic(client.ga4PropertyId, range.prevStart, range.prevEnd),
-  ]).catch(e => { console.error('LinkedIn report failed:', e.message); return [null, null]; });
+  // LinkedIn traffic and CMS work done. Failures here must never break the comparison.
+  const [liRes, workDone] = await Promise.all([
+    Promise.all([
+      getLinkedInTraffic(client.ga4PropertyId, range.start, range.end),
+      getLinkedInTraffic(client.ga4PropertyId, range.prevStart, range.prevEnd),
+    ]).catch(e => { console.error('LinkedIn report failed:', e.message); return [null, null]; }),
+    getCmsWorkDone(client, range.start, range.end).catch(e => {
+      console.error('CMS work done fetch failed:', e.message);
+      return { connected: !!client.cmsApiKeyEnc, platform: client.cmsPlatform || null, published: [], updated: [], error: e.message };
+    }),
+  ]);
+  const [liCur, liPrev] = liRes;
 
   const tot = rows => rows[0] || { clicks: 0, impressions: 0, ctr: 0, position: 0 };
   const sc = tot(gscTotCur);
@@ -897,13 +921,26 @@ async function buildComparison(client, query) {
     },
   };
 
+  const topQueries = [...qCur]
+    .sort((a, b) => (b.clicks || 0) - (a.clicks || 0) || (b.impressions || 0) - (a.impressions || 0))
+    .slice(0, 6)
+    .map(r => ({
+      query: r.keys?.[0] || '',
+      clicks: r.clicks || 0,
+      impressions: r.impressions || 0,
+      position: r.position ?? null,
+    }));
+
   const body = {
     range,
     gscRange: g,
+    searchCountry,
     thresholds: { ...t, blogOnly },
     totals,
     explanations: explainTotals(totals),
     linkedin: buildLinkedIn(liCur, liPrev),
+    workDone,
+    topQueries,
     queries: withWhy(findMovers(qCur, qPrev, t), t),
     pages: withWhy(findMovers(pCur, pPrev, t, blogOnly ? key => key.includes('/blog') : () => true), t),
   };
@@ -1042,20 +1079,324 @@ const pctTxt = p => (p == null ? 'new' : `${p > 0 ? '+' : ''}${p.toFixed(1)}%`);
 const mmss = sec => { const t = Math.round(sec || 0); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
 const dayTxt = s => new Date(`${s}T00:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
 
-// Turns the plain-text email into a tidy HTML email: ALL-CAPS lines become headings, "• " lines become bullets, URLs become links.
+// Structured HTML email formatter: renders **semi-bold** spans, section labels in semi-bold, bullets, and links.
 function textToHtml(text) {
-  const link = s => s.replace(/(https?:\/\/[^\s<>"']+)/g, '<a href="$1" style="color:#2563eb">$1</a>');
+  const formatInline = escaped => {
+    let out = escaped.replace(
+      /\*\*(.+?)\*\*/g,
+      '<strong style="font-weight:600;color:#111827">$1</strong>'
+    );
+    out = out.replace(
+      /(https?:\/\/[^\s<>"',;)]+)/g,
+      '<a href="$1" style="color:#2563eb;text-decoration:underline;word-break:break-word">$1</a>'
+    );
+    return out;
+  };
+
+  const SECTION_RE = /^(Work completed|UAE organic search|Organic search|[A-Z]{2,3} organic search|What changed|Next week|Next month|View dashboard):(.*)$/i;
+
   const body = String(text).split(/\r?\n/).map(raw => {
     const trimmed = raw.trim();
-    const line = escapeHtml(trimmed);
     if (!trimmed) return '<div style="height:10px"></div>';
+
     if (/^[A-Z][A-Z0-9 &'()\/,.\-–—]{2,48}$/.test(trimmed)) {
-      return `<div style="margin:20px 0 6px;padding-bottom:4px;border-bottom:1px solid #e5e7eb;font-weight:700;font-size:13px;letter-spacing:0.04em;color:#111827">${line}</div>`;
+      return `<div style="margin:18px 0 6px;padding-bottom:4px;border-bottom:1px solid #e5e7eb;font-weight:600;font-size:13px;letter-spacing:0.04em;color:#111827">${escapeHtml(trimmed)}</div>`;
     }
-    if (line.startsWith('• ')) return `<div style="margin:3px 0;padding-left:16px;text-indent:-12px">${link(line)}</div>`;
-    return `<div style="margin:3px 0">${link(line)}</div>`;
+
+    const sec = trimmed.match(SECTION_RE);
+    if (sec) {
+      const label = escapeHtml(`${sec[1]}:`);
+      const rest = formatInline(escapeHtml(sec[2].trim()));
+      return `<div style="margin:10px 0;line-height:1.6"><strong style="font-weight:600;color:#111827">${label}</strong>${rest ? ` ${rest}` : ''}</div>`;
+    }
+
+    const line = escapeHtml(trimmed);
+    if (line.startsWith('• ')) {
+      return `<div style="margin:4px 0;padding-left:16px;text-indent:-12px">${formatInline(line)}</div>`;
+    }
+    return `<div style="margin:6px 0">${formatInline(line)}</div>`;
   }).join('');
-  return `<div style="font-family:Arial,sans-serif;font-size:14px;line-height:1.55;color:#1f2937;max-width:640px">${body}</div>`;
+
+  return `<div style="background:#f8fafc;padding:24px 16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;font-size:14px;line-height:1.6;color:#1f2937"><div style="max-width:640px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:10px;padding:24px 28px">${body}</div></div>`;
+}
+
+function normalizeSiteOrigin(siteUrl) {
+  const s = String(siteUrl || '').trim();
+  if (!s) return '';
+  if (s.startsWith('sc-domain:')) {
+    const host = s.slice('sc-domain:'.length).replace(/\/+$/, '').trim();
+    return host ? `https://${host}` : '';
+  }
+  try {
+    return new URL(s).origin;
+  } catch {
+    return s.replace(/\/+$/, '');
+  }
+}
+
+function wpAuthHeaders(rawKey) {
+  const key = String(rawKey || '').trim();
+  if (key.includes(':')) {
+    return { Authorization: `Basic ${Buffer.from(key, 'utf8').toString('base64')}` };
+  }
+  return { Authorization: `Bearer ${key}` };
+}
+
+async function resolveWpOrigin(gscSiteUrl) {
+  const origin = normalizeSiteOrigin(gscSiteUrl);
+  if (!origin) throw new Error('Site URL is missing.');
+  try {
+    const res = await axios.get(`${origin}/wp-json/`, { timeout: 10000, maxRedirects: 5 });
+    const finalUrl = res.request?.res?.responseUrl;
+    if (finalUrl) return new URL(finalUrl).origin;
+  } catch (e) {
+    const finalUrl = e?.request?.res?.responseUrl;
+    if (finalUrl) {
+      try { return new URL(finalUrl).origin; } catch { /* fallback below */ }
+    }
+  }
+  return origin;
+}
+
+function parseUtcMs(str) {
+  if (!str) return NaN;
+  const s = String(str).trim();
+  const iso = /[zZ]|[+-]\d{2}:?\d{2}$/.test(s) ? s : `${s}Z`;
+  return Date.parse(iso);
+}
+
+async function pickWebflowSite(apiKey, gscSiteUrl) {
+  const res = await axios.get('https://api.webflow.com/v2/sites', {
+    headers: { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' },
+    timeout: 15000,
+  });
+  const sites = res.data?.sites || [];
+  if (!sites.length) throw new Error('No Webflow sites found for this API token.');
+  const origin = normalizeSiteOrigin(gscSiteUrl);
+  let targetHost = '';
+  try { targetHost = new URL(origin).hostname.replace(/^www\./, '').toLowerCase(); } catch { /* ignore */ }
+  const match = targetHost
+    ? sites.find(s =>
+        (s.customDomains || []).some(d => String(d.url || '').replace(/^www\./, '').toLowerCase() === targetHost) ||
+        String(s.shortName || '').toLowerCase() === targetHost.split('.')[0]
+      )
+    : null;
+  const site = match || sites[0];
+  const primaryDomain = site.customDomains?.[0]?.url;
+  const siteOrigin = origin || (primaryDomain ? `https://${primaryDomain}` : `https://${site.shortName}.webflow.io`);
+  return { site, siteOrigin };
+}
+
+async function detectAndVerifyCmsKey(rawKey, gscSiteUrl) {
+  const key = String(rawKey || '').trim();
+  if (!key) return null;
+
+  // WordPress Application Passwords are provided as "username:application_password"
+  if (key.includes(':')) {
+    const wpOrigin = await resolveWpOrigin(gscSiteUrl);
+    try {
+      await axios.get(`${wpOrigin}/wp-json/wp/v2/types`, {
+        headers: { ...wpAuthHeaders(key), Accept: 'application/json' },
+        timeout: 15000,
+      });
+      return { platform: 'wordpress' };
+    } catch (e) {
+      const status = e.response?.status;
+      if (status === 401 || status === 403) {
+        throw new Error('WordPress authentication failed. Use "username:application_password" from Users -> Profile -> Application Passwords.');
+      }
+      throw new Error(`WordPress REST API check failed (${status || e.message}). Ensure ${wpOrigin}/wp-json/ is accessible.`);
+    }
+  }
+
+  // Otherwise try Webflow Data API v2 Site Token first
+  try {
+    await pickWebflowSite(key, gscSiteUrl);
+    return { platform: 'webflow' };
+  } catch (wfErr) {
+    const wfStatus = wfErr.response?.status;
+    // Fallback: try WordPress Bearer token (e.g., JWT/API Key plugin)
+    try {
+      const wpOrigin = await resolveWpOrigin(gscSiteUrl);
+      await axios.get(`${wpOrigin}/wp-json/wp/v2/types`, {
+        headers: { ...wpAuthHeaders(key), Accept: 'application/json' },
+        timeout: 12000,
+      });
+      return { platform: 'wordpress' };
+    } catch {
+      if (wfStatus === 401 || wfStatus === 403) {
+        throw new Error('API key check failed. For Webflow, ensure the Site Token has sites:read, pages:read, and cms:read scopes. For WordPress, enter "username:application_password".');
+      }
+      throw new Error(`Could not verify Webflow/WordPress API key (${wfErr.message}).`);
+    }
+  }
+}
+
+async function getWebflowWorkDone(apiKey, gscSiteUrl, start, end) {
+  const headers = { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' };
+  const { site, siteOrigin } = await pickWebflowSite(apiKey, gscSiteUrl);
+  const startMs = Date.parse(`${start}T00:00:00.000Z`);
+  const endMs = Date.parse(`${end}T23:59:59.999Z`);
+
+  const [pagesRes, colsRes] = await Promise.all([
+    axios.get(`https://api.webflow.com/v2/sites/${site.id}/pages`, { headers, params: { limit: 100 }, timeout: 15000 }),
+    axios.get(`https://api.webflow.com/v2/sites/${site.id}/collections`, { headers, timeout: 15000 }),
+  ]);
+
+  const published = [];
+  const updated = [];
+
+  for (const p of (pagesRes.data?.pages || [])) {
+    if (p.draft || p.archived) continue;
+    const createdAt = parseUtcMs(p.createdOn);
+    const updatedAt = parseUtcMs(p.lastUpdated);
+    const path = p.publishedPath || (p.slug ? `/${p.slug}` : '/');
+    const item = {
+      title: p.title || path,
+      url: `${siteOrigin}${path.startsWith('/') ? path : `/${path}`}`,
+      type: 'Page',
+      date: (p.lastUpdated || p.createdOn || '').slice(0, 10),
+    };
+    if (createdAt >= startMs && createdAt <= endMs) {
+      item.date = (p.createdOn || '').slice(0, 10);
+      published.push(item);
+    } else if (updatedAt >= startMs && updatedAt <= endMs && (!Number.isFinite(createdAt) || updatedAt - createdAt > 10 * 60 * 1000)) {
+      updated.push(item);
+    }
+  }
+
+  const collections = colsRes.data?.collections || [];
+  await Promise.all(collections.map(async col => {
+    let offset = 0;
+    const limit = 100;
+    while (offset < 500) {
+      const r = await axios.get(`https://api.webflow.com/v2/collections/${col.id}/items`, {
+        headers,
+        params: { limit, offset },
+        timeout: 15000,
+      });
+      const items = r.data?.items || [];
+      for (const it of items) {
+        if (it.isDraft || it.isArchived || !it.lastPublished) continue;
+        const createdAt = parseUtcMs(it.createdOn);
+        const pubAt = parseUtcMs(it.lastPublished);
+        const updAt = parseUtcMs(it.lastUpdated || it.lastPublished);
+        const slug = it.fieldData?.slug || '';
+        const title = it.fieldData?.name || it.fieldData?.title || slug || 'Untitled';
+        const path = col.slug && slug ? `/${col.slug}/${slug}` : (slug ? `/${slug}` : '');
+        if (!path) continue;
+        const base = {
+          title,
+          url: `${siteOrigin}${path}`,
+          type: col.displayName || 'CMS',
+          date: '',
+        };
+        const firstPublishWindow = Number.isFinite(createdAt) && Number.isFinite(pubAt) && (pubAt - createdAt <= 48 * 3600 * 1000);
+        if ((createdAt >= startMs && createdAt <= endMs) || (firstPublishWindow && pubAt >= startMs && pubAt <= endMs)) {
+          published.push({ ...base, date: (it.lastPublished || it.createdOn || '').slice(0, 10) });
+        } else if ((updAt >= startMs && updAt <= endMs) || (pubAt >= startMs && pubAt <= endMs)) {
+          updated.push({ ...base, date: (it.lastUpdated || it.lastPublished || '').slice(0, 10) });
+        }
+      }
+      const total = r.data?.pagination?.total || 0;
+      offset += items.length;
+      if (items.length < limit || offset >= total) break;
+    }
+  }));
+
+  published.sort((a, b) => b.date.localeCompare(a.date));
+  updated.sort((a, b) => b.date.localeCompare(a.date));
+
+  return {
+    connected: true,
+    platform: 'webflow',
+    siteName: site.displayName || siteOrigin,
+    range: { start, end },
+    published: published.slice(0, 50),
+    updated: updated.slice(0, 50),
+    error: null,
+  };
+}
+
+async function getWordPressWorkDone(apiKey, gscSiteUrl, start, end) {
+  const wpOrigin = await resolveWpOrigin(gscSiteUrl);
+  const headers = { ...wpAuthHeaders(apiKey), Accept: 'application/json' };
+  const startMs = Date.parse(`${start}T00:00:00.000Z`);
+  const endMs = Date.parse(`${end}T23:59:59.999Z`);
+
+  const SKIP_TYPES = new Set(['attachment', 'nav_menu_item', 'wp_block', 'wp_template', 'wp_template_part', 'wp_navigation', 'wp_font_family', 'wp_font_face']);
+  let contentTypes = [
+    { restBase: 'posts', label: 'Blog post' },
+    { restBase: 'pages', label: 'Page' },
+  ];
+
+  try {
+    const typesRes = await axios.get(`${wpOrigin}/wp-json/wp/v2/types`, { headers, timeout: 15000 });
+    const discovered = Object.values(typesRes.data || {})
+      .filter(t => t.rest_base && !SKIP_TYPES.has(t.slug))
+      .map(t => ({
+        restBase: t.rest_base,
+        label: t.slug === 'post' ? 'Blog post' : t.slug === 'page' ? 'Page' : (t.name || t.rest_base),
+      }));
+    if (discovered.length) contentTypes = discovered;
+  } catch { /* fallback to posts & pages */ }
+
+  const published = [];
+  const updated = [];
+  const seen = new Set();
+
+  await Promise.all(contentTypes.map(async ({ restBase, label }) => {
+    try {
+      const r = await axios.get(`${wpOrigin}/wp-json/wp/v2/${restBase}`, {
+        headers,
+        params: {
+          per_page: 100,
+          modified_after: `${start}T00:00:00Z`,
+          orderby: 'modified',
+          order: 'desc',
+          _fields: 'id,title,link,date_gmt,modified_gmt,status,type',
+        },
+        timeout: 15000,
+      });
+      for (const p of (Array.isArray(r.data) ? r.data : [])) {
+        if (!p.link || seen.has(p.link)) continue;
+        seen.add(p.link);
+        const createdAt = parseUtcMs(p.date_gmt);
+        const updatedAt = parseUtcMs(p.modified_gmt);
+        const title = String(p.title?.rendered || p.link).replace(/<[^>]+>/g, '').trim();
+        const base = { title, url: p.link, type: label, date: '' };
+        if (createdAt >= startMs && createdAt <= endMs) {
+          published.push({ ...base, date: (p.date_gmt || '').slice(0, 10) });
+        } else if (updatedAt >= startMs && updatedAt <= endMs && (!Number.isFinite(createdAt) || updatedAt - createdAt > 10 * 60 * 1000)) {
+          updated.push({ ...base, date: (p.modified_gmt || '').slice(0, 10) });
+        }
+      }
+    } catch { /* skip inaccessible custom post type */ }
+  }));
+
+  published.sort((a, b) => b.date.localeCompare(a.date));
+  updated.sort((a, b) => b.date.localeCompare(a.date));
+
+  return {
+    connected: true,
+    platform: 'wordpress',
+    siteName: wpOrigin,
+    range: { start, end },
+    published: published.slice(0, 50),
+    updated: updated.slice(0, 50),
+    error: null,
+  };
+}
+
+async function getCmsWorkDone(client, start, end) {
+  if (!client?.cmsApiKeyEnc) {
+    return { connected: false, platform: null, range: { start, end }, published: [], updated: [], error: null };
+  }
+  const apiKey = decryptSecret(client.cmsApiKeyEnc);
+  if (client.cmsPlatform === 'wordpress') {
+    return getWordPressWorkDone(apiKey, client.gscSiteUrl, start, end);
+  }
+  return getWebflowWorkDone(apiKey, client.gscSiteUrl, start, end);
 }
 
 // Saved dashboard passwords are encrypted at rest. CREDENTIAL_KEY must be set on the server.
@@ -1078,40 +1419,27 @@ function decryptSecret(packed) {
   }
 }
 
-// Added at send time, so the link, login and sign-off never sit in the saved draft.
+// Added only when client has one-time onboarding credentials configured.
 function emailFooter(client, { masked = false } = {}) {
-  const url = clean(process.env.DASHBOARD_URL);
+  const url = clean(process.env.DASHBOARD_URL).replace(/\/+$/, '');
   const user = String(client.loginUsername || '').trim();
   const hasPw = !!client.loginPasswordEnc;
-  if (!url && !user && !hasPw) return '';
+  if (!user && !hasPw) return '';
   const lines = ['DASHBOARD ACCESS'];
-  if (url) lines.push(`For more information, visit the SEO Dashboard: ${url}`);
+  if (url) lines.push(`Dashboard: ${url}/dashboard/${client._id}`);
   if (user) lines.push(`Username: ${user}`);
   if (hasPw) lines.push(`Password: ${masked ? '(shown in the real email)' : decryptSecret(client.loginPasswordEnc)}`);
   return lines.join('\n');
 }
 
-function finalEmailText(client, body, opts) {
+function finalEmailText(client, body, opts = {}) {
   const text = String(body || '').trimEnd();
-  const signedAlready = /(regards|sincerely|thanks),?\s*$/i.test(text);
-  const signOff = signedAlready ? '' : `Regards,\n${clean(process.env.EMAIL_SIGNATURE) || 'SEO Team'}`;
-  return [text, emailFooter(client, opts), signOff].filter(Boolean).join('\n\n');
+  const includeLogin = opts.includeLogin !== false;
+  const footer = includeLogin ? emailFooter(client, opts) : '';
+  return [text, footer].filter(Boolean).join('\n\n');
 }
 
-// ---------- Team copy: sent automatically to the team's own addresses, no draft, no client login ----------
-function teamEmailText(client, body) {
-  const url = clean(process.env.DASHBOARD_URL).replace(/\/+$/, '');
-  const lines = [
-    'INTERNAL COPY',
-    `This is the automatic team copy for ${client.name}. The client version is only sent after the draft has been reviewed and approved.`,
-    '',
-    String(body || '').trimEnd(),
-  ];
-  if (url) lines.push('', 'DASHBOARD', `Review and send the client version: ${url}/digests`, `SEO Dashboard: ${url}`);
-  lines.push('', `Regards,\n${clean(process.env.EMAIL_SIGNATURE) || 'SEO Team'}`);
-  return lines.join('\n');
-}
-
+// ---------- Team copy: identical format to the client email ----------
 async function sendTeamCopy(d, client) {
   const to = client.emailEnabled !== false ? (client.teamEmails || []) : [];
   if (!to.length) return null;
@@ -1119,11 +1447,15 @@ async function sendTeamCopy(d, client) {
   let status = 'sent';
   let error = '';
   try {
-    await sendEmail({ to, subject: `[Team copy] ${d.emailSubject}`, text: teamEmailText(client, d.emailBody) });
+    await sendEmail({
+      to,
+      subject: d.emailSubject,
+      text: finalEmailText(client, d.emailBody, { includeLogin: false }),
+    });
   } catch (e) {
     status = 'failed';
     error = sendErr(e);
-    console.error(`Team copy failed for ${client.name}:`, error);
+    console.error(`Team email failed for ${client.name}:`, error);
   }
   await Digest.updateOne({ _id: d._id }, { $set: { 'teamDelivery.status': status, 'teamDelivery.error': error, 'teamDelivery.at': new Date() } });
   return status;
@@ -1250,63 +1582,110 @@ function linkedinFacts(li) {
   };
 }
 
-function periodLine(cmp) {
-  const r = cmp.range, g = cmp.gscRange;
-  let s = `Period: ${dayTxt(r.start)} to ${dayTxt(r.end)}, compared with ${dayTxt(r.prevStart)} to ${dayTxt(r.prevEnd)}.`;
-  if (g && g.shiftedDays > 0) s += ` Search figures cover ${dayTxt(g.start)} to ${dayTxt(g.end)}, because Google reports search data a few days late.`;
-  return s;
+function shortRangeTxt(start, end) {
+  return `${dayTxt(start)}–${dayTxt(end)}`;
 }
 
-function keyNumberLines(cmp) {
-  const t = cmp.totals;
-  const line = (label, m, fmt = n0) => `• ${label}: ${fmt(m.cur)} (${pctTxt(m.changePct)})`;
-  const pos = t.position;
-  const posTxt = pos.cur == null ? 'n/a'
-    : `${pos.cur.toFixed(1)} (${pos.delta == null || Math.abs(pos.delta) < 0.05 ? 'unchanged' : pos.delta > 0 ? `improved by ${pos.delta.toFixed(1)}` : `dropped by ${Math.abs(pos.delta).toFixed(1)}`})`;
-  return [
-    line('Website sessions', t.sessions),
-    line('Website users', t.users),
-    line('Key events (goals)', t.keyEvents),
-    line('Search clicks', t.clicks),
-    line('Search impressions', t.impressions),
-    line('Click-through rate', t.ctr, v => `${v.toFixed(1)}%`),
-    `• Average search position: ${posTxt}`,
-  ];
-}
-
-function fallbackChanges(cmp) {
-  const out = [];
-  const add = (label, arr, isPage) => arr.slice(0, 3).forEach(i => out.push(`• ${label}: ${isPage ? pathOf(i.key) : i.key} (${n0(i.prevClicks)} to ${n0(i.clicks)} clicks)`));
-  add('Gained clicks', cmp.queries.clickWinners, false);
-  add('Lost clicks', cmp.queries.clickLosers, false);
-  add('Page gaining clicks', cmp.pages.clickWinners, true);
-  add('Page losing clicks', cmp.pages.clickLosers, true);
-  return out.length ? out.join('\n') : '• No search term or page moved past our alert thresholds this week.';
-}
-
-// Numbers and tables come from code (always correct); Claude only writes the short explanations.
-function assembleEmail(client, cmp, p) {
-  const out = [
-    'Hello,', '',
-    p.summary || `Here is your weekly SEO update for ${client.name}.`, '',
-    periodLine(cmp), '',
-    'KEY NUMBERS', ...keyNumberLines(cmp), '',
-    'WHAT CHANGED IN SEARCH', p.changes || fallbackChanges(cmp), '',
-  ];
-  if (cmp.linkedin) {
-    out.push('LINKEDIN CAMPAIGNS');
-    if (p.linkedin) out.push(p.linkedin);
-    out.push(...linkedinLines(cmp.linkedin), '');
+function workCompletedLine(cmp) {
+  const wd = cmp.workDone;
+  if (!wd || !wd.connected) {
+    return 'Work completed: No Webflow/WordPress work log connected yet.';
   }
-  if (p.next) out.push('NEXT STEPS', p.next, '');
-  return out.join('\n').trimEnd();
+  const pub = wd.published || [];
+  const upd = wd.updated || [];
+  if (!pub.length && !upd.length) {
+    return 'Work completed: No new pages published or existing pages updated during this period.';
+  }
+  const parts = [];
+  if (pub.length) {
+    parts.push(`Published **${pub.length} ${pub.length === 1 ? 'new page/post' : 'new pages/posts'}**`);
+  }
+  if (upd.length) {
+    parts.push(`optimized **${upd.length} existing ${upd.length === 1 ? 'page' : 'pages'}**`);
+  }
+  const links = [...pub, ...upd].slice(0, 8).map(i => i.url).filter(Boolean).join(', ');
+  return `Work completed: ${parts.join(' and ')}${links ? `: ${links}` : '.'}`;
+}
+
+function organicSearchLine(cmp) {
+  const g = cmp.gscRange || cmp.range;
+  const t = cmp.totals;
+  const label = cmp.searchCountry === 'ARE'
+    ? 'UAE organic search'
+    : cmp.searchCountry
+      ? `${cmp.searchCountry} organic search`
+      : 'Organic search';
+
+  const curDates = shortRangeTxt(g.start, g.end);
+  const prevDates = shortRangeTxt(g.prevStart, g.prevEnd);
+  const top = (cmp.topQueries || []).slice(0, 3);
+  const priorityStr = top.length
+    ? ` Priority queries: ${top.map(q => `${q.query} — **${n0(q.clicks)} clicks / ${n0(q.impressions)} impressions**`).join('; ')}.`
+    : '';
+
+  return `${label}: Search Console’s latest complete period, **${curDates}**, recorded **${n0(t.clicks.cur)} clicks** and **${n0(t.impressions.cur)} impressions**, compared with ${prevDates} (**${n0(t.clicks.prev)} clicks** and **${n0(t.impressions.prev)} impressions**).${priorityStr}`;
+}
+
+function fallbackWhatChanged(cmp, reportType) {
+  const t = cmp.totals;
+  const noun = reportType === 'monthly' ? 'this month' : 'this week';
+  const cPct = t.clicks.changePct;
+  const iPct = t.impressions.changePct;
+  const pd = t.position.delta;
+  const flatClicks = cPct != null && Math.abs(cPct) < 5;
+  const flatImpr = iPct != null && Math.abs(iPct) < 5;
+  const flatPos = pd == null || Math.abs(pd) < 0.5;
+  if (flatClicks && flatImpr && flatPos) {
+    return `No material change ${noun}.`;
+  }
+  const posPart = t.position.cur != null && t.position.prev != null
+    ? ` and average position moved from **${t.position.prev.toFixed(1)}** to **${t.position.cur.toFixed(1)}**`
+    : '';
+  return `Impressions changed by **${pctTxt(iPct)}** (${n0(t.impressions.prev)} to ${n0(t.impressions.cur)}), clicks moved from **${n0(t.clicks.prev)}** to **${n0(t.clicks.cur)}**${posPart}.`;
+}
+
+function fallbackNextSteps(cmp) {
+  const topLoser = cmp.queries.clickLosers[0] || cmp.queries.positionDown[0];
+  if (topLoser) {
+    return `Review ranking and snippet CTR for "${topLoser.key}" and refresh priority landing pages.`;
+  }
+  return 'Continue publishing target content and monitoring priority search queries.';
+}
+
+function defaultEmailSubject(client, cmp, reportType) {
+  const kind = reportType === 'monthly' ? 'monthly' : 'weekly';
+  return `${client.name} SEO ${kind} update | ${shortRangeTxt(cmp.range.start, cmp.range.end)}`;
+}
+
+// Structured report format: exact same clean format for both team and clients.
+function assembleEmail(client, cmp, p, reportType = 'weekly') {
+  const nextLabel = reportType === 'monthly' ? 'Next month:' : 'Next week:';
+  const baseUrl = clean(process.env.DASHBOARD_URL).replace(/\/+$/, '');
+  const dashboardLink = baseUrl ? `${baseUrl}/dashboard/${client._id}` : '';
+
+  const lines = [
+    'Hi,',
+    '',
+    workCompletedLine(cmp),
+    '',
+    organicSearchLine(cmp),
+    '',
+    `What changed: ${p.whatChanged || fallbackWhatChanged(cmp, reportType)}`,
+    '',
+    `${nextLabel} ${p.nextSteps || fallbackNextSteps(cmp)}`,
+  ];
+
+  if (dashboardLink) {
+    lines.push('', `View dashboard: ${dashboardLink}`);
+  }
+  return lines.join('\n').trimEnd();
 }
 
 // ---------- Draft writing (Claude) ----------
 const pathOf = u => { try { const x = new URL(u); return x.pathname + x.search; } catch { return u; } };
 const r1 = n => (n == null ? null : Math.round(n * 10) / 10);
 
-function digestFacts(client, cmp) {
+function digestFacts(client, cmp, reportType = 'weekly') {
   const totals = Object.fromEntries(Object.entries(cmp.totals).map(([k, v]) => [
     k,
     k === 'position'
@@ -1316,30 +1695,38 @@ function digestFacts(client, cmp) {
   const row = (i, isPage) => ({
     item: isPage ? pathOf(i.key) : i.key,
     clicks: i.clicks, previousClicks: i.prevClicks,
+    impressions: i.impressions, previousImpressions: i.prevImpressions,
     position: r1(i.position), previousPosition: r1(i.prevPosition),
     likelyCause: i.why.cause, confidence: i.why.confidence,
   });
   const top = (arr, isPage) => arr.slice(0, 6).map(i => row(i, isPage));
   return {
     client: client.name,
+    reportType,
+    searchRegion: cmp.searchCountry || 'Global',
     period: `${cmp.range.start} to ${cmp.range.end}`,
     previousPeriod: `${cmp.range.prevStart} to ${cmp.range.prevEnd}`,
-    searchConsoleWindowShiftedEarlierByDays: cmp.gscRange.shiftedDays,
+    searchConsolePeriod: `${cmp.gscRange.start} to ${cmp.gscRange.end}`,
+    searchConsolePreviousPeriod: `${cmp.gscRange.prevStart} to ${cmp.gscRange.prevEnd}`,
     totals,
+    topQueries: cmp.topQueries || [],
     likelyCausesForTotals: cmp.explanations,
     queries: {
       rankingUp: top(cmp.queries.positionUp), rankingDown: top(cmp.queries.positionDown),
       gainingClicks: top(cmp.queries.clickWinners), losingClicks: top(cmp.queries.clickLosers),
     },
     pages: { gainingClicks: top(cmp.pages.clickWinners, true), losingClicks: top(cmp.pages.clickLosers, true) },
-    linkedin: linkedinFacts(cmp.linkedin),
+    workDone: cmp.workDone?.connected ? {
+      platform: cmp.workDone.platform,
+      published: (cmp.workDone.published || []).slice(0, 10).map(x => ({ title: x.title, url: x.url, type: x.type, date: x.date })),
+      updated: (cmp.workDone.updated || []).slice(0, 10).map(x => ({ title: x.title, url: x.url, type: x.type, date: x.date })),
+    } : null,
   };
 }
 
-const DIGEST_TAGS = ['slack', 'email_subject', 'email_summary', 'email_changes', 'email_linkedin', 'email_next'];
+const DIGEST_TAGS = ['slack', 'what_changed', 'next_steps'];
 
-function parseDigest(text, clientName) {
-  // Reads <tag>…</tag>. If a closing tag is missing (reply cut off), reads up to the next tag or the end.
+function parseDigest(text) {
   const any = DIGEST_TAGS.join('|');
   const grab = tag => {
     const m = text.match(new RegExp(`<${tag}>([\\s\\S]*?)(?:</${tag}>|(?=<(?:${any})>)|$)`));
@@ -1348,95 +1735,196 @@ function parseDigest(text, clientName) {
   const clean2 = s => s.replace(new RegExp(`</?(?:${any})>`, 'g'), '').trim();
   return {
     slackText: clean2(grab('slack')) || clean2(text).slice(0, 900),
-    emailSubject: (clean2(grab('email_subject')) || `${clientName}: weekly SEO update`).slice(0, 200),
     parts: {
-      summary: clean2(grab('email_summary')),
-      changes: clean2(grab('email_changes')),
-      linkedin: clean2(grab('email_linkedin')),
-      next: clean2(grab('email_next')),
+      whatChanged: clean2(grab('what_changed')),
+      nextSteps: clean2(grab('next_steps')),
     },
   };
 }
 
-async function writeDigest(client, cmp) {
-  const facts = digestFacts(client, cmp);
-  const prompt = `You write parts of the weekly SEO update for "${client.name}". Use ONLY the facts in the JSON. Rules:
-- "likelyCause" and "likelyCausesForTotals" are rule-based guesses, not facts. Always call them "likely" or "possible", keep the confidence level, and never add a cause that is not in the JSON.
-- Do not mention AI Overviews or competitors.
-- If a list is empty, say nothing moved past the thresholds there. Do not invent movement.
-- Do not write greetings, sign-offs, headings, tables of totals or login details. The system adds those.
-- Clicks and impressions are whole numbers. Round other numbers sensibly.
-- The "linkedin" fact is website traffic measured in Google Analytics (visits, engagement, key events). It has no ad spend, impressions or clicks. Only describe what the fact contains.
+async function writeDigest(client, cmp, reportType = 'weekly') {
+  const facts = digestFacts(client, cmp, reportType);
+  const periodWord = reportType === 'monthly' ? 'this month' : 'this week';
+  const nextWord = reportType === 'monthly' ? 'next month' : 'next week';
+  const subject = defaultEmailSubject(client, cmp, reportType);
+
+  let parsed = { slackText: '', parts: { whatChanged: '', nextSteps: '' } };
+  try {
+    const prompt = `You write two concise sections of a ${reportType} SEO update for "${client.name}" (plus a brief Slack summary). Use ONLY the facts in the JSON. Rules:
+- Be concise, factual, and executive-ready.
+- Wrap key metrics/numbers in **double asterisks** so they render semi-bold (e.g. **+1.4%**, **53** to **27**, **13.7** to **18.7**).
+- Do not mention AI Overviews, competitors, greetings, headings, or sign-offs.
+- Clicks and impressions are whole numbers. Round positions to 1 decimal place.
 
 Write in exactly this format:
 <slack>
-For the internal team, in Slack mrkdwn (single *asterisks* for bold, • for bullets), under 900 characters: one headline line, 3 to 5 bullets on the biggest changes (include LinkedIn if present), one line on what to check next.
+In Slack mrkdwn (single *asterisks* for bold, • for bullets), under 800 characters: headline for "${subject}", 3 bullets covering work completed, organic search clicks/impressions, and top change, plus 1 line on ${nextWord}.
 </slack>
-<email_subject>
-A short, plain subject line.
-</email_subject>
-<email_summary>
-2 to 3 plain sentences with the overall picture this week, for the client.
-</email_summary>
-<email_changes>
-3 to 6 lines, each starting with "• ": the biggest search changes (gains first, then things to watch), each with its likely reason in a few words.
-</email_changes>
-<email_linkedin>
-1 to 2 plain sentences on how the LinkedIn traffic performed. Leave this empty if there is no "linkedin" fact.
-</email_linkedin>
-<email_next>
-2 to 3 lines, each starting with "• ": suggested next steps based only on the data.
-</email_next>
+<what_changed>
+1 to 2 plain sentences with one evidence-based observation from the data (or literally "No material change ${periodWord}." if clicks, impressions, and position barely moved). Example style: "Impressions were nearly flat (**+1.4%**), but clicks fell from **53** to **27** and average position moved from **13.7** to **18.7**. We’re checking which queries and pages drove the change."
+</what_changed>
+<next_steps>
+1 to 2 specific, concrete SEO priorities for ${nextWord} based only on the data (no bullet prefix needed if 1-2 sentences, or concise single line).
+</next_steps>
 
 Facts:
 ${JSON.stringify(facts)}`;
 
-  const msg = await anthropic.messages.create({
-    model: 'claude-sonnet-5',
-    max_tokens: 2500,
-    thinking: { type: 'disabled' },
-    messages: [{ role: 'user', content: prompt }],
-  });
-  const text = msg.content.find(b => b.type === 'text')?.text || '';
-  if (!text) throw new Error('Claude returned no text.');
-  const parsed = parseDigest(text, client.name);
-  return { slackText: parsed.slackText, emailSubject: parsed.emailSubject, emailBody: assembleEmail(client, cmp, parsed.parts) };
+    const msg = await anthropic.messages.create({
+      model: 'claude-sonnet-5',
+      max_tokens: 1500,
+      thinking: { type: 'disabled' },
+      messages: [{ role: 'user', content: prompt }],
+    });
+    const text = msg.content.find(b => b.type === 'text')?.text || '';
+    if (text) parsed = parseDigest(text);
+  } catch (e) {
+    console.error(`Claude digest write failed for ${client.name}, using deterministic fallback:`, e.message);
+  }
+
+  const slackFallback = `*${subject}*\n• ${organicSearchLine(cmp).replace(/\*\*/g, '*')}\n• ${parsed.parts.whatChanged || fallbackWhatChanged(cmp, reportType).replace(/\*\*/g, '*')}`;
+  return {
+    slackText: parsed.slackText || slackFallback.slice(0, 900),
+    emailSubject: subject.slice(0, 200),
+    emailBody: assembleEmail(client, cmp, parsed.parts, reportType),
+  };
 }
 
-// ---------- Weekly drafts (safe to call any number of times) ----------
-// Week = Monday to Sunday in IST. One draft per client per week.
+// ---------- Weekly & Monthly drafts (safe to call any number of times) ----------
+function istNow() {
+  return new Date(Date.now() + 330 * 60000);
+}
+
+// Week = Monday to Sunday in IST.
 function currentWeekKey() {
-  const ist = new Date(Date.now() + 330 * 60000);
+  const ist = istNow();
   const sinceMonday = (ist.getUTCDay() + 6) % 7;
   return fmtDate(new Date(ist.getTime() - sinceMonday * DAY_MS));
 }
 
+// Previous completed calendar month in IST (e.g., on Dec 1 -> 2026-11-01 to 2026-11-30).
+function previousMonthPeriod() {
+  const ist = istNow();
+  const y = ist.getUTCFullYear();
+  const m = ist.getUTCMonth(); // 0..11
+  const startD = new Date(Date.UTC(y, m - 1, 1));
+  const endD = new Date(Date.UTC(y, m, 0));
+  const ym = `${startD.getUTCFullYear()}-${String(startD.getUTCMonth() + 1).padStart(2, '0')}`;
+  return { weekKey: `monthly-${ym}`, start: fmtDate(startD), end: fmtDate(endD) };
+}
+
+async function deliverToClient(d, client, actorUsername) {
+  const claimed = await Digest.findOneAndUpdate(
+    { _id: d._id, status: { $in: ['draft', 'failed'] } },
+    { $set: { status: 'sending', approvedBy: actorUsername } }
+  );
+  if (!claimed) return { ok: false, code: 409, message: 'This digest is not waiting for approval (already sent, sending or discarded).' };
+
+  const prevStatus = claimed.status;
+  const release = async (code, message) => {
+    await Digest.updateOne({ _id: claimed._id }, { $set: { status: prevStatus } });
+    return { ok: false, code, message };
+  };
+
+  const slackDone = claimed.delivery?.slack?.status === 'sent';
+  const emailDone = claimed.delivery?.email?.status === 'sent';
+  const wantSlack = client.slackEnabled !== false && !!client.slackWebhookUrl && !slackDone;
+  const wantEmail = client.emailEnabled !== false && (client.emailRecipients?.length || 0) > 0 && !emailDone;
+  if (!wantSlack && !wantEmail && !slackDone && !emailDone) {
+    return release(400, 'Nothing to send to. Turn on Email (with recipients) or Slack (with a webhook) in Delivery settings.');
+  }
+
+  let emailText = claimed.emailBody;
+  if (wantEmail) {
+    try { emailText = finalEmailText(client, claimed.emailBody, { includeLogin: true }); }
+    catch (e) { return release(500, e.message); }
+  }
+
+  const [slackRes, emailRes] = await Promise.allSettled([
+    wantSlack ? sendSlack(client.slackWebhookUrl, claimed.slackText) : Promise.resolve(),
+    wantEmail ? sendEmail({ to: client.emailRecipients, subject: claimed.emailSubject, text: emailText }) : Promise.resolve(),
+  ]);
+
+  // The dashboard password is for one email only: once it has been delivered, delete it from the server.
+  if (wantEmail && emailRes.status === 'fulfilled' && client.loginPasswordEnc) {
+    await Client.updateOne({ _id: client._id }, { $set: { loginPasswordEnc: '' } });
+  }
+
+  const set = {};
+  const record = (name, wanted, r) => {
+    if (!wanted) return;
+    set[`delivery.${name}.status`] = r.status === 'fulfilled' ? 'sent' : 'failed';
+    set[`delivery.${name}.error`] = r.status === 'rejected' ? sendErr(r.reason) : '';
+    set[`delivery.${name}.at`] = new Date();
+  };
+  record('slack', wantSlack, slackRes);
+  record('email', wantEmail, emailRes);
+
+  const failed = (wantSlack && slackRes.status === 'rejected') || (wantEmail && emailRes.status === 'rejected');
+  set.status = failed ? 'failed' : 'sent';
+  if (!failed) set.sentAt = new Date();
+  await Digest.updateOne({ _id: claimed._id }, { $set: set });
+  return { ok: true, status: set.status };
+}
+
 let digestRunning = false;
 
-async function createWeeklyDrafts({ clientId = null, force = false } = {}) {
+async function createDigests({ reportType = 'weekly', clientId = null, force = false } = {}) {
   if (digestRunning) return;
   digestRunning = true;
+  const type = reportType === 'monthly' ? 'monthly' : 'weekly';
   try {
-    const weekKey = currentWeekKey();
-    // Scheduled / bulk runs only cover clients whose weekly report is switched ON.
-    // A run for one named client (testing) works whatever the switch says.
-    const clients = clientId ? await Client.find({ _id: clientId }) : await Client.find({ weeklyReport: true });
+    const monthPeriod = type === 'monthly' ? previousMonthPeriod() : null;
+    const weekKey = type === 'monthly' ? monthPeriod.weekKey : currentWeekKey();
+
+    const filter = clientId
+      ? { _id: clientId }
+      : type === 'monthly'
+        ? { monthlyReport: true }
+        : { weeklyReport: true };
+    const clients = await Client.find(filter);
+
     for (const client of clients) {
       try {
         const existing = await Digest.findOne({ clientId: client._id, weekKey });
         if (existing && (!force || ['sent', 'sending'].includes(existing.status))) continue;
 
-        const cmp = await buildComparison(client, { days: 7 });
-        const text = await writeDigest(client, cmp);
+        const country = client.searchCountry === 'ALL' ? 'ALL' : (client.searchCountry || 'ARE');
+        const cmpQuery = type === 'monthly'
+          ? { start: monthPeriod.start, end: monthPeriod.end, country }
+          : { days: 7, country };
+
+        const cmp = await buildComparison(client, cmpQuery);
+        const text = await writeDigest(client, cmp, type);
         const saved = await Digest.findOneAndUpdate(
           { clientId: client._id, weekKey },
-          { $set: { ...text, range: { start: cmp.range.start, end: cmp.range.end }, status: 'draft', delivery: {}, teamDelivery: {}, approvedBy: null, sentAt: null } },
+          {
+            $set: {
+              ...text,
+              reportType: type,
+              range: { start: cmp.range.start, end: cmp.range.end },
+              status: 'draft',
+              delivery: {},
+              teamDelivery: {},
+              approvedBy: null,
+              sentAt: null,
+            },
+          },
           { upsert: true, new: true }
         );
-        console.log(`Digest draft ready: ${client.name} (${weekKey})`);
-        if (!force) await sendTeamCopy(saved, client); // the team copy goes out automatically; tests and regenerated drafts never email the team
+        console.log(`${type} digest draft ready: ${client.name} (${weekKey})`);
+
+        if (!force) {
+          // Team always gets automatic emails for both weekly and monthly reports
+          await sendTeamCopy(saved, client);
+          // Client gets automatic Monthly email on the 1st only when autoSendToClient is ON
+          if (type === 'monthly' && client.autoSendToClient === true) {
+            const res = await deliverToClient(saved, client, 'auto');
+            if (!res.ok) console.log(`Monthly auto-send skipped for ${client.name}: ${res.message}`);
+          }
+        }
       } catch (e) {
-        console.error(`Digest failed for ${client.name}:`, e.message);
+        console.error(`${type} digest failed for ${client.name}:`, e.message);
       }
     }
   } finally {
@@ -1444,13 +1932,20 @@ async function createWeeklyDrafts({ clientId = null, force = false } = {}) {
   }
 }
 
-// ---------- Digest + delivery-settings routes (admin only) ----------
+async function createWeeklyDrafts(opts = {}) {
+  return createDigests({ ...opts, reportType: opts.reportType || 'weekly' });
+}
+
+// ---------- Digest + delivery-settings routes ----------
 app.get('/api/delivery', requireAuth, requireAdmin, async (req, res) => {
   const clients = await Client.find().sort({ name: 1 });
   res.json(clients.map(c => ({
     id: c._id,
     name: c.name,
     weeklyReport: c.weeklyReport === true,
+    monthlyReport: c.monthlyReport === true,
+    autoSendToClient: c.autoSendToClient === true,
+    searchCountry: c.searchCountry || 'ARE',
     emailEnabled: c.emailEnabled !== false,
     slackEnabled: c.slackEnabled !== false,
     hasWebhook: !!c.slackWebhookUrl,
@@ -1467,16 +1962,35 @@ app.put('/api/clients/:id/delivery', requireAuth, requireAdmin, async (req, res)
   const client = await Client.findById(req.params.id);
   if (!client) return res.status(404).json({ message: 'Client not found.' });
 
-  // If models.js lacks a field, Mongoose silently drops it and the switch would look saved but never persist. Say so instead.
-  const fieldFor = { teamEmails: 'teamEmails', weeklyReport: 'weeklyReport', emailEnabled: 'emailEnabled', slackEnabled: 'slackEnabled', loginUsername: 'loginUsername', loginPassword: 'loginPasswordEnc' };
+  const fieldFor = {
+    teamEmails: 'teamEmails',
+    weeklyReport: 'weeklyReport',
+    monthlyReport: 'monthlyReport',
+    autoSendToClient: 'autoSendToClient',
+    searchCountry: 'searchCountry',
+    emailEnabled: 'emailEnabled',
+    slackEnabled: 'slackEnabled',
+    loginUsername: 'loginUsername',
+    loginPassword: 'loginPasswordEnc',
+  };
   const missing = Object.entries(fieldFor).filter(([key, path]) => req.body[key] !== undefined && !Client.schema.path(path)).map(([, path]) => path);
   if (missing.length) {
     return res.status(500).json({ message: `models.js is missing these fields in clientSchema: ${missing.join(', ')}. Add them, push, and wait for Render to redeploy.` });
   }
 
-  const { slackWebhookUrl, emailRecipients, teamEmails, weeklyReport, emailEnabled, slackEnabled, loginUsername, loginPassword } = req.body;
+  const {
+    slackWebhookUrl, emailRecipients, teamEmails,
+    weeklyReport, monthlyReport, autoSendToClient, searchCountry,
+    emailEnabled, slackEnabled, loginUsername, loginPassword,
+  } = req.body;
 
   if (typeof weeklyReport === 'boolean') client.weeklyReport = weeklyReport;
+  if (typeof monthlyReport === 'boolean') client.monthlyReport = monthlyReport;
+  if (typeof autoSendToClient === 'boolean') client.autoSendToClient = autoSendToClient;
+  if (typeof searchCountry === 'string') {
+    const code = searchCountry.trim().toUpperCase();
+    client.searchCountry = code === 'ALL' || /^[A-Z]{3}$/.test(code) ? code : 'ARE';
+  }
   if (typeof emailEnabled === 'boolean') client.emailEnabled = emailEnabled;
   if (typeof slackEnabled === 'boolean') client.slackEnabled = slackEnabled;
 
@@ -1512,23 +2026,29 @@ app.put('/api/clients/:id/delivery', requireAuth, requireAdmin, async (req, res)
 
   const emailReady = client.emailEnabled !== false && ((client.emailRecipients?.length || 0) + (client.teamEmails?.length || 0)) > 0;
   const slackReady = client.slackEnabled !== false && !!client.slackWebhookUrl;
-  if (client.weeklyReport === true && !emailReady && !slackReady) {
-    return res.status(400).json({ message: 'Add at least one email recipient (with Email on), or a Slack webhook (with Slack on), before turning weekly reports on.' });
+  if ((client.weeklyReport === true || client.monthlyReport === true) && !emailReady && !slackReady) {
+    return res.status(400).json({ message: 'Add at least one email recipient (with Email on), or a Slack webhook (with Slack on), before turning reports on.' });
+  }
+  if (client.autoSendToClient === true && !(client.emailEnabled !== false && (client.emailRecipients?.length || 0) > 0) && !slackReady) {
+    return res.status(400).json({ message: 'Add at least one client email recipient or Slack webhook before turning automatic send to client on.' });
   }
 
   await client.save();
   res.json({ status: 'ok' });
 });
 
-app.get('/api/digests', requireAuth, requireAdmin, async (req, res) => {
-  const digests = await Digest.find().sort({ createdAt: -1 }).limit(60).lean();
+app.get('/api/digests', requireAuth, async (req, res) => {
+  const filter = req.user.allClients ? {} : { clientId: { $in: req.user.clientIds } };
+  const digests = await Digest.find(filter).sort({ createdAt: -1 }).limit(60).lean();
   const clients = await Client.find({ _id: { $in: digests.map(d => d.clientId) } }).lean();
   const byId = new Map(clients.map(c => [String(c._id), c]));
   res.json(digests.map(d => {
     const c = byId.get(String(d.clientId));
     return {
       id: d._id,
+      clientId: d.clientId,
       clientName: c?.name || 'Deleted client',
+      reportType: d.reportType || (String(d.weekKey || '').startsWith('monthly-') ? 'monthly' : 'weekly'),
       weekKey: d.weekKey,
       range: d.range,
       status: d.status,
@@ -1538,20 +2058,25 @@ app.get('/api/digests', requireAuth, requireAdmin, async (req, res) => {
       delivery: d.delivery || {},
       approvedBy: d.approvedBy,
       sentAt: d.sentAt,
-      // What a real send would reach right now (switches applied)
       slackConfigured: c?.slackEnabled !== false && !!c?.slackWebhookUrl,
       emailCount: c?.emailEnabled !== false ? (c?.emailRecipients?.length || 0) : 0,
       hasWebhook: !!c?.slackWebhookUrl,
       teamCount: c?.emailEnabled !== false ? (c?.teamEmails?.length || 0) : 0,
       teamDelivery: d.teamDelivery || {},
       weeklyReport: c?.weeklyReport === true,
+      monthlyReport: c?.monthlyReport === true,
+      autoSendToClient: c?.autoSendToClient === true,
       updatedAt: d.updatedAt,
     };
   }));
 });
 
-app.patch('/api/digests/:id', requireAuth, requireAdmin, async (req, res) => {
+app.patch('/api/digests/:id', requireAuth, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
+  const existing = await Digest.findById(req.params.id);
+  if (!existing) return res.status(404).json({ message: 'Digest not found.' });
+  if (!canAccessClient(req.user, existing.clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
+
   const set = {};
   const { slackText, emailSubject, emailBody } = req.body;
   if (typeof slackText === 'string') set.slackText = slackText.slice(0, 4000);
@@ -1563,8 +2088,12 @@ app.patch('/api/digests/:id', requireAuth, requireAdmin, async (req, res) => {
   res.json({ status: 'ok' });
 });
 
-app.post('/api/digests/:id/discard', requireAuth, requireAdmin, async (req, res) => {
+app.post('/api/digests/:id/discard', requireAuth, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
+  const existing = await Digest.findById(req.params.id);
+  if (!existing) return res.status(404).json({ message: 'Digest not found.' });
+  if (!canAccessClient(req.user, existing.clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
+
   const d = await Digest.findOneAndUpdate({ _id: req.params.id, status: { $in: ['draft', 'failed'] } }, { $set: { status: 'discarded' } });
   if (!d) return res.status(409).json({ message: 'Only drafts can be discarded.' });
   res.json({ status: 'ok' });
@@ -1577,11 +2106,12 @@ app.delete('/api/digests/:id', requireAuth, requireAdmin, async (req, res) => {
   res.json({ status: 'ok' });
 });
 
-// Sends (or resends) the team copy for one draft. Works whatever the weekly-report switch says.
-app.post('/api/digests/:id/send-team', requireAuth, requireAdmin, async (req, res) => {
+// Sends (or resends) the team email for one draft. Uses the exact same format.
+app.post('/api/digests/:id/send-team', requireAuth, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
   const d = await Digest.findById(req.params.id);
   if (!d) return res.status(404).json({ message: 'Digest not found.' });
+  if (!canAccessClient(req.user, d.clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
   const client = await Client.findById(d.clientId);
   if (!client) return res.status(404).json({ message: 'The client for this digest no longer exists.' });
   if (client.emailEnabled === false || !(client.teamEmails || []).length) {
@@ -1593,10 +2123,11 @@ app.post('/api/digests/:id/send-team', requireAuth, requireAdmin, async (req, re
 
 // Testing: sends a copy to an address you choose (and optionally to the client's Slack channel).
 // Never touches the digest's status, never reaches the client's email recipients.
-app.post('/api/digests/:id/test-send', requireAuth, requireAdmin, async (req, res) => {
+app.post('/api/digests/:id/test-send', requireAuth, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
   const d = await Digest.findById(req.params.id);
   if (!d) return res.status(404).json({ message: 'Digest not found.' });
+  if (!canAccessClient(req.user, d.clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
   const client = await Client.findById(d.clientId);
 
   const email = String(req.body?.email || '').trim().toLowerCase();
@@ -1606,7 +2137,7 @@ app.post('/api/digests/:id/test-send', requireAuth, requireAdmin, async (req, re
   if (wantSlack && !client?.slackWebhookUrl) return res.status(400).json({ message: 'This client has no Slack webhook saved.' });
 
   const [emailRes, slackRes] = await Promise.allSettled([
-    email ? sendEmail({ to: [email], subject: `[TEST] ${d.emailSubject}`, text: `*** TEST: this was not sent to the client ***\n\n${finalEmailText(client || {}, d.emailBody, { masked: true })}` }) : Promise.resolve(),
+    email ? sendEmail({ to: [email], subject: `[TEST] ${d.emailSubject}`, text: finalEmailText(client || {}, d.emailBody, { masked: true }) }) : Promise.resolve(),
     wantSlack ? sendSlack(client.slackWebhookUrl, `*[TEST, not the real report]*\n${d.slackText}`) : Promise.resolve(),
   ]);
 
@@ -1616,94 +2147,79 @@ app.post('/api/digests/:id/test-send', requireAuth, requireAdmin, async (req, re
   res.json(result);
 });
 
-app.post('/api/digests/:id/approve', requireAuth, requireAdmin, async (req, res) => {
+app.post('/api/digests/:id/approve', requireAuth, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
+  const existing = await Digest.findById(req.params.id);
+  if (!existing) return res.status(404).json({ message: 'Digest not found.' });
+  if (!canAccessClient(req.user, existing.clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
 
-  // Atomic claim, so a double click can never send twice
-  const d = await Digest.findOneAndUpdate(
-    { _id: req.params.id, status: { $in: ['draft', 'failed'] } },
-    { $set: { status: 'sending', approvedBy: req.user.username } }
-  ); // returns the document as it was before the claim
-  if (!d) return res.status(409).json({ message: 'This digest is not waiting for approval (already sent, sending or discarded).' });
+  const client = await Client.findById(existing.clientId);
+  if (!client) return res.status(404).json({ message: 'The client for this digest no longer exists.' });
 
-  const prevStatus = d.status;
-  const release = (code, message) => Digest.updateOne({ _id: d._id }, { $set: { status: prevStatus } }).then(() => res.status(code).json({ message }));
-
-  const client = await Client.findById(d.clientId);
-  if (!client) return release(404, 'The client for this digest no longer exists.');
-  if (client.weeklyReport !== true) {
-    return release(400, 'Weekly reports are OFF for this client. Turn them on in Delivery settings, or use Send test.');
-  }
-
-  const slackDone = d.delivery?.slack?.status === 'sent';
-  const emailDone = d.delivery?.email?.status === 'sent';
-  const wantSlack = client.slackEnabled !== false && !!client.slackWebhookUrl && !slackDone;
-  const wantEmail = client.emailEnabled !== false && (client.emailRecipients?.length || 0) > 0 && !emailDone;
-  if (!wantSlack && !wantEmail && !slackDone && !emailDone) {
-    return release(400, 'Nothing to send to. Turn on Email (with recipients) or Slack (with a webhook) in Delivery settings.');
-  }
-
-  let emailText = d.emailBody;
-  if (wantEmail) {
-    try { emailText = finalEmailText(client, d.emailBody); } catch (e) { return release(500, e.message); }
-  }
-
-  const [slackRes, emailRes] = await Promise.allSettled([
-    wantSlack ? sendSlack(client.slackWebhookUrl, d.slackText) : Promise.resolve(),
-    wantEmail ? sendEmail({ to: client.emailRecipients, subject: d.emailSubject, text: emailText }) : Promise.resolve(),
-  ]);
-
-  // The dashboard password is for one email only: once it has been delivered, delete it from the server.
-  if (wantEmail && emailRes.status === 'fulfilled' && client.loginPasswordEnc) {
-    await Client.updateOne({ _id: client._id }, { $set: { loginPasswordEnc: '' } });
-  }
-
-  const set = {};
-  const record = (name, wanted, r) => {
-    if (!wanted) return;
-    set[`delivery.${name}.status`] = r.status === 'fulfilled' ? 'sent' : 'failed';
-    set[`delivery.${name}.error`] = r.status === 'rejected' ? sendErr(r.reason) : '';
-    set[`delivery.${name}.at`] = new Date();
-  };
-  record('slack', wantSlack, slackRes);
-  record('email', wantEmail, emailRes);
-
-  const failed = (wantSlack && slackRes.status === 'rejected') || (wantEmail && emailRes.status === 'rejected');
-  set.status = failed ? 'failed' : 'sent';
-  if (!failed) set.sentAt = new Date();
-  await Digest.updateOne({ _id: d._id }, { $set: set });
-
-  res.json({ status: set.status });
+  const out = await deliverToClient(existing, client, req.user.username);
+  if (!out.ok) return res.status(out.code).json({ message: out.message });
+  res.json({ status: out.status });
 });
 
-app.post('/api/digests/generate', requireAuth, requireAdmin, async (req, res) => {
+app.post('/api/digests/generate', requireAuth, async (req, res) => {
   if (digestRunning) return res.status(409).json({ message: 'A run is already in progress. Give it a minute, then refresh.' });
+  const reportType = req.body?.reportType === 'monthly' ? 'monthly' : 'weekly';
   const clientId = mongoose.isValidObjectId(req.body?.clientId) ? req.body.clientId : null;
-  if (!clientId && (await Client.countDocuments({ weeklyReport: true })) === 0) {
-    return res.status(400).json({ message: 'No clients have weekly reports ON. Pick a specific client, or switch one ON in Delivery settings.' });
+
+  if (clientId) {
+    if (!canAccessClient(req.user, clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
+  } else {
+    if (req.user.role !== 'admin') return res.status(403).json({ message: 'Select a specific client to generate a draft.' });
+    const flag = reportType === 'monthly' ? { monthlyReport: true } : { weeklyReport: true };
+    if ((await Client.countDocuments(flag)) === 0) {
+      return res.status(400).json({ message: `No clients have ${reportType} reports ON. Pick a specific client, or switch one ON in Delivery settings.` });
+    }
   }
-  createWeeklyDrafts({ clientId, force: req.body?.force === true }).catch(e => console.error('Digest run failed:', e.message));
+
+  createDigests({ reportType, clientId, force: req.body?.force === true }).catch(e => console.error('Digest run failed:', e.message));
   res.status(202).json({ status: 'started' });
 });
 
-// Called by an external scheduler (see setup notes). Secret goes in a header, never the URL.
-app.post('/api/cron/weekly-digest', (req, res) => {
+// Called by an external scheduler. Secret goes in a header, never the URL.
+function checkCronSecret(req) {
   const secret = process.env.CRON_SECRET || '';
   const given = String(req.headers['x-cron-secret'] || '');
-  const ok = secret.length >= 16 && given.length === secret.length &&
+  return secret.length >= 16 && given.length === secret.length &&
     crypto.timingSafeEqual(Buffer.from(given), Buffer.from(secret));
-  if (!ok) return res.status(401).json({ message: 'Unauthorized.' });
-  res.status(202).json({ status: 'started', weekKey: currentWeekKey() });
-  createWeeklyDrafts().catch(e => console.error('Weekly digest run failed:', e.message));
+}
+
+app.post('/api/cron/weekly-digest', (req, res) => {
+  if (!checkCronSecret(req)) return res.status(401).json({ message: 'Unauthorized.' });
+  const type = req.query.type === 'monthly' ? 'monthly' : 'weekly';
+  res.status(202).json({ status: 'started', reportType: type, weekKey: type === 'monthly' ? previousMonthPeriod().weekKey : currentWeekKey() });
+  createDigests({ reportType: type }).catch(e => console.error('Scheduled digest run failed:', e.message));
 });
 
-// Backup triggers: Monday 08:00 IST if the server happens to be awake, and a catch-up
-// shortly after every boot (Render wakes the service, this fills in any missing draft).
+app.post('/api/cron/monthly-digest', (req, res) => {
+  if (!checkCronSecret(req)) return res.status(401).json({ message: 'Unauthorized.' });
+  res.status(202).json({ status: 'started', reportType: 'monthly', weekKey: previousMonthPeriod().weekKey });
+  createDigests({ reportType: 'monthly' }).catch(e => console.error('Monthly digest run failed:', e.message));
+});
+
+// Backup triggers: Monday 08:00 IST (Weekly), 1st of month 08:00 IST (Monthly),
+// plus a catch-up shortly after boot.
 cron.schedule('0 8 * * 1', () => {
-  createWeeklyDrafts().catch(e => console.error('Weekly digest run failed:', e.message));
+  createDigests({ reportType: 'weekly' }).catch(e => console.error('Weekly digest run failed:', e.message));
 }, { timezone: 'Asia/Kolkata' });
-setTimeout(() => {
-  createWeeklyDrafts().catch(e => console.error('Digest catch-up failed:', e.message));
+
+cron.schedule('0 8 1 * *', () => {
+  createDigests({ reportType: 'monthly' }).catch(e => console.error('Monthly digest run failed:', e.message));
+}, { timezone: 'Asia/Kolkata' });
+
+setTimeout(async () => {
+  try {
+    await createDigests({ reportType: 'weekly' });
+    if (istNow().getUTCDate() === 1) {
+      await createDigests({ reportType: 'monthly' });
+    }
+  } catch (e) {
+    console.error('Digest catch-up failed:', e.message);
+  }
 }, 30 * 1000);
 
 
@@ -1720,7 +2236,7 @@ app.get('/api/clients', requireAuth, async (req, res) => {
 });
 
 app.post('/api/clients', requireAuth, requireAdmin, async (req, res) => {
-  const { name, ga4PropertyId, gscSiteUrl, semrushDomain } = req.body;
+  const { name, ga4PropertyId, gscSiteUrl, semrushDomain, cmsApiKey } = req.body;
   if (!name || !ga4PropertyId || !gscSiteUrl) {
     return res.status(400).json({ message: 'Client name, GA4 Property ID, and Search Console Site URL are required.' });
   }
@@ -1745,16 +2261,57 @@ app.post('/api/clients', requireAuth, requireAdmin, async (req, res) => {
     }
   }
 
+  let cmsPlatform = null;
+  let cmsApiKeyEnc = '';
+  const cleanCmsKey = typeof cmsApiKey === 'string' ? cmsApiKey.trim() : '';
+  if (cleanCmsKey) {
+    try {
+      const verified = await detectAndVerifyCmsKey(cleanCmsKey, gscSiteUrl);
+      cmsPlatform = verified.platform;
+      cmsApiKeyEnc = encryptSecret(cleanCmsKey);
+    } catch (e) {
+      return res.status(400).json({ message: e.message });
+    }
+  }
+
   const client = await Client.create({
     name,
     ga4PropertyId,
     gscSiteUrl,
     semrushDomain: semrushDomain || null,
+    cmsPlatform,
+    cmsApiKeyEnc,
     status: 'verified',
   });
 
   refreshClient(client).catch(err => console.error('Initial refresh failed:', err.message));
   res.json({ id: client._id });
+});
+
+app.put('/api/clients/:id/cms', requireAuth, requireAdmin, async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Client not found.' });
+  const client = await Client.findById(req.params.id);
+  if (!client) return res.status(404).json({ message: 'Client not found.' });
+
+  const rawKey = typeof req.body?.cmsApiKey === 'string' ? req.body.cmsApiKey.trim() : '';
+  if (!rawKey) {
+    client.cmsPlatform = null;
+    client.cmsApiKeyEnc = '';
+    await client.save();
+    compareCache.clear();
+    return res.json({ connected: false, platform: null });
+  }
+
+  try {
+    const verified = await detectAndVerifyCmsKey(rawKey, client.gscSiteUrl);
+    client.cmsPlatform = verified.platform;
+    client.cmsApiKeyEnc = encryptSecret(rawKey);
+    await client.save();
+    compareCache.clear();
+    res.json({ connected: true, platform: verified.platform });
+  } catch (e) {
+    res.status(400).json({ message: e.message });
+  }
 });
 
 app.get('/api/dashboard/:clientId', requireAuth, requireClientAccess, async (req, res) => {
@@ -1769,6 +2326,7 @@ app.get('/api/dashboard/:clientId', requireAuth, requireClientAccess, async (req
 
   res.json({
     client: client.name,
+    cms: { connected: !!client.cmsApiKeyEnc, platform: client.cmsPlatform || null },
     data: snapshot.data,
     insights: snapshot.insights,
     updatedAt: snapshot.updatedAt,
