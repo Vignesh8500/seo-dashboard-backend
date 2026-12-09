@@ -2008,7 +2008,7 @@ async function createDigests({ reportType = 'weekly', clientId = null, force = f
 
         const cmp = await buildComparison(client, cmpQuery);
         const text = await writeDigest(client, cmp, type);
-        const saved = await Digest.findOneAndUpdate(
+        await Digest.findOneAndUpdate(
           { clientId: client._id, weekKey },
           {
             $set: {
@@ -2024,17 +2024,7 @@ async function createDigests({ reportType = 'weekly', clientId = null, force = f
           },
           { upsert: true, new: true }
         );
-        console.log(`${type} digest draft ready: ${client.name} (${weekKey})`);
-
-        if (!force) {
-          // Team always gets automatic emails for both weekly and monthly reports
-          await sendTeamCopy(saved, client);
-          // Client gets automatic Monthly email on the 1st only when autoSendToClient is ON
-          if (type === 'monthly' && client.autoSendToClient === true) {
-            const res = await deliverToClient(saved, client, 'auto');
-            if (!res.ok) console.log(`Monthly auto-send skipped for ${client.name}: ${res.message}`);
-          }
-        }
+        console.log(`${type} digest draft ready (awaiting manual send): ${client.name} (${weekKey})`);
       } catch (e) {
         console.error(`${type} digest failed for ${client.name}:`, e.message);
       }
@@ -2275,7 +2265,13 @@ app.post('/api/digests/:id/approve', requireAuth, requireAdmin, async (req, res)
 app.post('/api/digests/generate', requireAuth, requireAdmin, async (req, res) => {
   if (digestRunning) return res.status(409).json({ message: 'A run is already in progress. Give it a minute, then refresh.' });
   const reportType = req.body?.reportType === 'monthly' ? 'monthly' : 'weekly';
-  const clientId = mongoose.isValidObjectId(req.body?.clientId) ? req.body.clientId : null;
+  const rawClientId = req.body?.clientId;
+  const singleClient = req.body?.singleClient === true || rawClientId !== undefined;
+  const clientId = mongoose.isValidObjectId(rawClientId) ? String(rawClientId) : null;
+
+  if (singleClient && !clientId) {
+    return res.status(400).json({ message: 'Please select a valid client before generating a draft.' });
+  }
 
   if (!clientId) {
     const flag = reportType === 'monthly' ? { monthlyReport: true } : { weeklyReport: true };
@@ -2285,7 +2281,7 @@ app.post('/api/digests/generate', requireAuth, requireAdmin, async (req, res) =>
   }
 
   createDigests({ reportType, clientId, force: req.body?.force === true }).catch(e => console.error('Digest run failed:', e.message));
-  res.status(202).json({ status: 'started' });
+  res.status(202).json({ status: 'started', reportType, clientId });
 });
 
 // Called by an external scheduler. Secret goes in a header, never the URL.
@@ -2309,8 +2305,7 @@ app.post('/api/cron/monthly-digest', (req, res) => {
   createDigests({ reportType: 'monthly' }).catch(e => console.error('Monthly digest run failed:', e.message));
 });
 
-// Backup triggers: Monday 08:00 IST (Weekly), 1st of month 08:00 IST (Monthly),
-// plus a catch-up shortly after boot.
+// Scheduled draft creation only (emails are sent manually via Send to Team / Send to Client).
 cron.schedule('0 8 * * 1', () => {
   createDigests({ reportType: 'weekly' }).catch(e => console.error('Weekly digest run failed:', e.message));
 }, { timezone: 'Asia/Kolkata' });
@@ -2318,17 +2313,6 @@ cron.schedule('0 8 * * 1', () => {
 cron.schedule('0 8 1 * *', () => {
   createDigests({ reportType: 'monthly' }).catch(e => console.error('Monthly digest run failed:', e.message));
 }, { timezone: 'Asia/Kolkata' });
-
-setTimeout(async () => {
-  try {
-    await createDigests({ reportType: 'weekly' });
-    if (istNow().getUTCDate() === 1) {
-      await createDigests({ reportType: 'monthly' });
-    }
-  } catch (e) {
-    console.error('Digest catch-up failed:', e.message);
-  }
-}, 30 * 1000);
 
 
 
