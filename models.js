@@ -58,6 +58,7 @@ const digestSchema = new mongoose.Schema({
   teamDelivery: { status: String, error: String, at: Date },
   approvedBy: String,
   sentAt: Date,
+  generationMs: { type: Number, default: null },
 }, { timestamps: true });
 digestSchema.index({ clientId: 1, weekKey: 1 }, { unique: true });
 const Digest = mongoose.model('Digest', digestSchema);

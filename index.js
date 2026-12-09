@@ -1980,14 +1980,58 @@ async function deliverToClient(d, client, actorUsername) {
 }
 
 let digestRunning = false;
+let digestJobStatus = {
+  running: false,
+  reportType: null,
+  clientId: null,
+  clientName: null,
+  startedAt: null,
+  finishedAt: null,
+  durationMs: null,
+  createdCount: 0,
+  error: null,
+  steps: [],
+};
+
+function initJobSteps() {
+  return [
+    { key: 'fetch', label: 'Fetching GA4, Search Console & CMS data', status: 'pending', startedAt: null, finishedAt: null, durationMs: null },
+    { key: 'write', label: 'Generating softened SEO report', status: 'pending', startedAt: null, finishedAt: null, durationMs: null },
+    { key: 'save', label: 'Saving draft', status: 'pending', startedAt: null, finishedAt: null, durationMs: null },
+  ];
+}
+
+function setJobStep(key, status) {
+  const now = Date.now();
+  digestJobStatus.steps = digestJobStatus.steps.map(s => {
+    if (s.key !== key) return s;
+    if (status === 'active') return { ...s, status: 'active', startedAt: s.startedAt || now, finishedAt: null, durationMs: null };
+    const started = s.startedAt || now;
+    return { ...s, status, finishedAt: now, durationMs: now - started };
+  });
+}
 
 async function createDigests({ reportType = 'weekly', clientId = null, force = false } = {}) {
   if (digestRunning) return;
   digestRunning = true;
   const type = reportType === 'monthly' ? 'monthly' : 'weekly';
+  const jobStart = Date.now();
+  digestJobStatus = {
+    running: true,
+    reportType: type,
+    clientId: clientId ? String(clientId) : null,
+    clientName: null,
+    startedAt: jobStart,
+    finishedAt: null,
+    durationMs: null,
+    createdCount: 0,
+    error: null,
+    steps: initJobSteps(),
+  };
+
   try {
     const monthPeriod = type === 'monthly' ? previousMonthPeriod() : null;
-    const weekKey = type === 'monthly' ? monthPeriod.weekKey : currentWeekKey();
+    const baseWeekKey = type === 'monthly' ? monthPeriod.weekKey : currentWeekKey();
 
     const filter = clientId
       ? { _id: clientId }
@@ -1996,20 +2040,47 @@ async function createDigests({ reportType = 'weekly', clientId = null, force = f
         : { weeklyReport: true };
     const clients = await Client.find(filter);
 
+    if (!clients.length) {
+      throw new Error('No matching client found to generate a draft.');
+    }
+    if (clients.length === 1) {
+      digestJobStatus.clientName = clients[0].name;
+    }
+
     for (const client of clients) {
+      const clientStart = Date.now();
       try {
-        const existing = await Digest.findOne({ clientId: client._id, weekKey });
-        if (existing && (!force || ['sent', 'sending'].includes(existing.status))) continue;
+        const existingBase = await Digest.findOne({ clientId: client._id, weekKey: baseWeekKey });
+        if (existingBase && !force) continue;
+
+        let targetWeekKey = baseWeekKey;
+        if (existingBase && ['sent', 'sending'].includes(existingBase.status)) {
+          // Preserve already-sent report history and reuse any unsent regenerated draft or create a new draft key.
+          const openDraft = await Digest.findOne({
+            clientId: client._id,
+            weekKey: new RegExp(`^${baseWeekKey}#`),
+            status: { $in: ['draft', 'failed', 'discarded'] },
+          }).sort({ updatedAt: -1 });
+          targetWeekKey = openDraft ? openDraft.weekKey : `${baseWeekKey}#${Date.now().toString(36)}`;
+        }
 
         const country = client.searchCountry === 'ALL' ? 'ALL' : (client.searchCountry || 'ARE');
         const cmpQuery = type === 'monthly'
           ? { start: monthPeriod.start, end: monthPeriod.end, country }
           : { days: 7, country };
 
+        setJobStep('fetch', 'active');
         const cmp = await buildComparison(client, cmpQuery);
+        setJobStep('fetch', 'done');
+
+        setJobStep('write', 'active');
         const text = await writeDigest(client, cmp, type);
+        setJobStep('write', 'done');
+
+        setJobStep('save', 'active');
+        const totalMs = Date.now() - clientStart;
         await Digest.findOneAndUpdate(
-          { clientId: client._id, weekKey },
+          { clientId: client._id, weekKey: targetWeekKey },
           {
             $set: {
               ...text,
@@ -2020,16 +2091,28 @@ async function createDigests({ reportType = 'weekly', clientId = null, force = f
               teamDelivery: {},
               approvedBy: null,
               sentAt: null,
+              generationMs: totalMs,
             },
           },
           { upsert: true, new: true }
         );
-        console.log(`${type} digest draft ready (awaiting manual send): ${client.name} (${weekKey})`);
+        setJobStep('save', 'done');
+        digestJobStatus.createdCount += 1;
+        console.log(`${type} digest draft ready (awaiting manual send): ${client.name} (${targetWeekKey}) in ${totalMs}ms`);
       } catch (e) {
         console.error(`${type} digest failed for ${client.name}:`, e.message);
+        digestJobStatus.error = `${client.name}: ${e.message}`;
+        const activeStep = digestJobStatus.steps.find(s => s.status === 'active');
+        if (activeStep) setJobStep(activeStep.key, 'error');
       }
     }
+  } catch (e) {
+    digestJobStatus.error = e.message;
   } finally {
+    const end = Date.now();
+    digestJobStatus.running = false;
+    digestJobStatus.finishedAt = end;
+    digestJobStatus.durationMs = end - jobStart;
     digestRunning = false;
   }
 }
@@ -2167,9 +2250,19 @@ app.get('/api/digests', requireAuth, requireAdmin, async (req, res) => {
       weeklyReport: c?.weeklyReport === true,
       monthlyReport: c?.monthlyReport === true,
       autoSendToClient: c?.autoSendToClient === true,
+      generationMs: d.generationMs ?? null,
       updatedAt: d.updatedAt,
     };
   }));
+});
+
+app.get('/api/digests/status', requireAuth, requireAdmin, (req, res) => {
+  res.json({
+    ...digestJobStatus,
+    elapsedMs: digestJobStatus.running && digestJobStatus.startedAt
+      ? Date.now() - digestJobStatus.startedAt
+      : digestJobStatus.durationMs,
+  });
 });
 
 app.patch('/api/digests/:id', requireAuth, requireAdmin, async (req, res) => {
