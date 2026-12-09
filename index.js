@@ -2149,9 +2149,8 @@ app.put('/api/clients/:id/delivery', requireAuth, requireAdmin, async (req, res)
   res.json({ status: 'ok' });
 });
 
-app.get('/api/digests', requireAuth, async (req, res) => {
-  const filter = req.user.allClients ? {} : { clientId: { $in: req.user.clientIds } };
-  const digests = await Digest.find(filter).sort({ createdAt: -1 }).limit(60).lean();
+app.get('/api/digests', requireAuth, requireAdmin, async (req, res) => {
+  const digests = await Digest.find().sort({ createdAt: -1 }).limit(60).lean();
   const clients = await Client.find({ _id: { $in: digests.map(d => d.clientId) } }).lean();
   const byId = new Map(clients.map(c => [String(c._id), c]));
   res.json(digests.map(d => {
@@ -2183,11 +2182,10 @@ app.get('/api/digests', requireAuth, async (req, res) => {
   }));
 });
 
-app.patch('/api/digests/:id', requireAuth, async (req, res) => {
+app.patch('/api/digests/:id', requireAuth, requireAdmin, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
   const existing = await Digest.findById(req.params.id);
   if (!existing) return res.status(404).json({ message: 'Digest not found.' });
-  if (!canAccessClient(req.user, existing.clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
 
   const set = {};
   const { slackText, emailSubject, emailBody } = req.body;
@@ -2200,11 +2198,10 @@ app.patch('/api/digests/:id', requireAuth, async (req, res) => {
   res.json({ status: 'ok' });
 });
 
-app.post('/api/digests/:id/discard', requireAuth, async (req, res) => {
+app.post('/api/digests/:id/discard', requireAuth, requireAdmin, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
   const existing = await Digest.findById(req.params.id);
   if (!existing) return res.status(404).json({ message: 'Digest not found.' });
-  if (!canAccessClient(req.user, existing.clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
 
   const d = await Digest.findOneAndUpdate({ _id: req.params.id, status: { $in: ['draft', 'failed'] } }, { $set: { status: 'discarded' } });
   if (!d) return res.status(409).json({ message: 'Only drafts can be discarded.' });
@@ -2219,11 +2216,10 @@ app.delete('/api/digests/:id', requireAuth, requireAdmin, async (req, res) => {
 });
 
 // Sends (or resends) the team email for one draft. Uses the exact same format.
-app.post('/api/digests/:id/send-team', requireAuth, async (req, res) => {
+app.post('/api/digests/:id/send-team', requireAuth, requireAdmin, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
   const d = await Digest.findById(req.params.id);
   if (!d) return res.status(404).json({ message: 'Digest not found.' });
-  if (!canAccessClient(req.user, d.clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
   const client = await Client.findById(d.clientId);
   if (!client) return res.status(404).json({ message: 'The client for this digest no longer exists.' });
   if (client.emailEnabled === false || !(client.teamEmails || []).length) {
@@ -2235,11 +2231,10 @@ app.post('/api/digests/:id/send-team', requireAuth, async (req, res) => {
 
 // Testing: sends a copy to an address you choose (and optionally to the client's Slack channel).
 // Never touches the digest's status, never reaches the client's email recipients.
-app.post('/api/digests/:id/test-send', requireAuth, async (req, res) => {
+app.post('/api/digests/:id/test-send', requireAuth, requireAdmin, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
   const d = await Digest.findById(req.params.id);
   if (!d) return res.status(404).json({ message: 'Digest not found.' });
-  if (!canAccessClient(req.user, d.clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
   const client = await Client.findById(d.clientId);
 
   const email = String(req.body?.email || '').trim().toLowerCase();
@@ -2259,11 +2254,15 @@ app.post('/api/digests/:id/test-send', requireAuth, async (req, res) => {
   res.json(result);
 });
 
-app.post('/api/digests/:id/approve', requireAuth, async (req, res) => {
+app.post('/api/digests/:id/approve', requireAuth, requireAdmin, async (req, res) => {
   if (!mongoose.isValidObjectId(req.params.id)) return res.status(404).json({ message: 'Digest not found.' });
   const existing = await Digest.findById(req.params.id);
   if (!existing) return res.status(404).json({ message: 'Digest not found.' });
-  if (!canAccessClient(req.user, existing.clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
+
+  const reportType = existing.reportType || (String(existing.weekKey || '').startsWith('monthly-') ? 'monthly' : 'weekly');
+  if (reportType !== 'monthly') {
+    return res.status(400).json({ message: 'Only Monthly reports can be sent to clients. Weekly reports are for the team only.' });
+  }
 
   const client = await Client.findById(existing.clientId);
   if (!client) return res.status(404).json({ message: 'The client for this digest no longer exists.' });
@@ -2273,15 +2272,12 @@ app.post('/api/digests/:id/approve', requireAuth, async (req, res) => {
   res.json({ status: out.status });
 });
 
-app.post('/api/digests/generate', requireAuth, async (req, res) => {
+app.post('/api/digests/generate', requireAuth, requireAdmin, async (req, res) => {
   if (digestRunning) return res.status(409).json({ message: 'A run is already in progress. Give it a minute, then refresh.' });
   const reportType = req.body?.reportType === 'monthly' ? 'monthly' : 'weekly';
   const clientId = mongoose.isValidObjectId(req.body?.clientId) ? req.body.clientId : null;
 
-  if (clientId) {
-    if (!canAccessClient(req.user, clientId)) return res.status(403).json({ message: 'You do not have access to this client.' });
-  } else {
-    if (req.user.role !== 'admin') return res.status(403).json({ message: 'Select a specific client to generate a draft.' });
+  if (!clientId) {
     const flag = reportType === 'monthly' ? { monthlyReport: true } : { weeklyReport: true };
     if ((await Client.countDocuments(flag)) === 0) {
       return res.status(400).json({ message: `No clients have ${reportType} reports ON. Pick a specific client, or switch one ON in Delivery settings.` });
